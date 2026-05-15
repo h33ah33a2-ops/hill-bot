@@ -9,6 +9,7 @@ import math
 import datetime
 import re
 import asyncio
+import sqlite3
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -19,13 +20,68 @@ intents = discord.Intents.default()
 intents.message_content = True
 intents.members = True
 intents.voice_states = True
+intents.presences = True  # REQUIRED FOR THE COOL STATUS AFK FEATURE
 
-bot = commands.Bot(command_prefix='!', intents=intents, help_command=None)
+bot = commands.Bot(command_prefix='$', intents=intents, help_command=None)
+
+# --- SQLITE DATABASE SETUP ---
+DB_FILE = "bot_data.db"
+
+def get_db():
+    conn = sqlite3.connect(DB_FILE)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def init_db():
+    conn = get_db()
+    c = conn.cursor()
+    c.executescript("""
+        CREATE TABLE IF NOT EXISTS xp_data (
+            guild_id INTEGER,
+            user_id INTEGER,
+            message_xp INTEGER DEFAULT 0,
+            voice_xp INTEGER DEFAULT 0,
+            PRIMARY KEY (guild_id, user_id)
+        );
+        CREATE TABLE IF NOT EXISTS economy (
+            guild_id INTEGER,
+            user_id INTEGER,
+            wallet INTEGER DEFAULT 0,
+            bank INTEGER DEFAULT 0,
+            last_daily REAL DEFAULT 0,
+            last_weekly REAL DEFAULT 0,
+            last_work REAL DEFAULT 0,
+            last_beg REAL DEFAULT 0,
+            inventory TEXT DEFAULT '[]',
+            PRIMARY KEY (guild_id, user_id)
+        );
+        CREATE TABLE IF NOT EXISTS warnings (
+            guild_id INTEGER,
+            user_id INTEGER,
+            count INTEGER DEFAULT 0,
+            PRIMARY KEY (guild_id, user_id)
+        );
+        CREATE TABLE IF NOT EXISTS afk_users (
+            guild_id INTEGER,
+            user_id INTEGER,
+            reason TEXT,
+            since REAL,
+            old_nick TEXT,
+            image_url TEXT,
+            PRIMARY KEY (guild_id, user_id)
+        );
+        CREATE TABLE IF NOT EXISTS level_channels (
+            guild_id INTEGER PRIMARY KEY,
+            channel_id INTEGER
+        );
+    """)
+    conn.commit()
+    conn.close()
+
+init_db()
 
 secret_role = "Gamer"
 
-XP_FILE = "xp_data.json"
-WARNINGS_FILE = "warnings.json"
 MESSAGE_XP_MIN = 15
 MESSAGE_XP_MAX = 25
 MESSAGE_XP_COOLDOWN = 60
@@ -33,6 +89,10 @@ VOICE_XP_PER_MINUTE = 10
 
 xp_data = {}
 warnings_data = {}
+economy = {}
+afk_users = {}
+afk_cooldowns = {}
+level_channels = {}
 message_cooldowns = {}
 voice_sessions = {}
 
@@ -46,70 +106,135 @@ EIGHT_BALL_RESPONSES = [
     "My sources say no.", "Outlook not so good.", "Very doubtful.",
 ]
 
+# --- SQLITE LOAD/SAVE FUNCTIONS ---
 
 def load_xp():
     global xp_data
-    if os.path.exists(XP_FILE):
-        try:
-            with open(XP_FILE, "r", encoding="utf-8") as f:
-                xp_data = json.load(f)
-        except (json.JSONDecodeError, OSError):
-            xp_data = {}
-    else:
-        xp_data = {}
-
+    xp_data = {}
+    conn = get_db()
+    for row in conn.execute("SELECT guild_id, user_id, message_xp, voice_xp FROM xp_data"):
+        g = str(row["guild_id"])
+        u = str(row["user_id"])
+        xp_data.setdefault(g, {})[u] = {"message_xp": row["message_xp"], "voice_xp": row["voice_xp"]}
+    conn.close()
 
 def save_xp():
-    try:
-        with open(XP_FILE, "w", encoding="utf-8") as f:
-            json.dump(xp_data, f)
-    except OSError:
-        pass
+    conn = get_db()
+    for gid, users in xp_data.items():
+        for uid, entry in users.items():
+            conn.execute(
+                "INSERT INTO xp_data (guild_id, user_id, message_xp, voice_xp) VALUES (?,?,?,?) "
+                "ON CONFLICT(guild_id, user_id) DO UPDATE SET message_xp=excluded.message_xp, voice_xp=excluded.voice_xp",
+                (int(gid), int(uid), entry.get("message_xp", 0), entry.get("voice_xp", 0))
+            )
+    conn.commit()
+    conn.close()
 
+def save_xp_entry(guild_id, user_id):
+    entry = xp_data.get(str(guild_id), {}).get(str(user_id), {"message_xp": 0, "voice_xp": 0})
+    conn = get_db()
+    conn.execute(
+        "INSERT INTO xp_data (guild_id, user_id, message_xp, voice_xp) VALUES (?,?,?,?) "
+        "ON CONFLICT(guild_id, user_id) DO UPDATE SET message_xp=excluded.message_xp, voice_xp=excluded.voice_xp",
+        (int(guild_id), int(user_id), entry.get("message_xp", 0), entry.get("voice_xp", 0))
+    )
+    conn.commit()
+    conn.close()
 
 def load_warnings():
     global warnings_data
-    if os.path.exists(WARNINGS_FILE):
-        try:
-            with open(WARNINGS_FILE, "r", encoding="utf-8") as f:
-                warnings_data = json.load(f)
-        except (json.JSONDecodeError, OSError):
-            warnings_data = {}
-    else:
-        warnings_data = {}
-
+    warnings_data = {}
+    conn = get_db()
+    for row in conn.execute("SELECT guild_id, user_id, count FROM warnings"):
+        g = str(row["guild_id"])
+        u = str(row["user_id"])
+        warnings_data.setdefault(g, {})[u] = row["count"]
+    conn.close()
 
 def save_warnings():
-    try:
-        with open(WARNINGS_FILE, "w", encoding="utf-8") as f:
-            json.dump(warnings_data, f)
-    except OSError:
-        pass
-
-
-ECON_FILE = "economy.json"
-economy = {}
-
+    conn = get_db()
+    for gid, users in warnings_data.items():
+        for uid, count in users.items():
+            conn.execute(
+                "INSERT INTO warnings (guild_id, user_id, count) VALUES (?,?,?) "
+                "ON CONFLICT(guild_id, user_id) DO UPDATE SET count=excluded.count",
+                (int(gid), int(uid), count)
+            )
+    conn.commit()
+    conn.close()
 
 def load_econ():
     global economy
-    if os.path.exists(ECON_FILE):
-        try:
-            with open(ECON_FILE, "r", encoding="utf-8") as f:
-                economy = json.load(f)
-        except (json.JSONDecodeError, OSError):
-            economy = {}
-    else:
-        economy = {}
-
+    economy = {}
+    conn = get_db()
+    for row in conn.execute("SELECT guild_id, user_id, wallet, bank, last_daily, last_weekly, last_work, last_beg, inventory FROM economy"):
+        g = str(row["guild_id"])
+        u = str(row["user_id"])
+        economy.setdefault(g, {})[u] = {
+            "wallet": row["wallet"], "bank": row["bank"],
+            "last_daily": row["last_daily"], "last_weekly": row["last_weekly"],
+            "last_work": row["last_work"], "last_beg": row["last_beg"],
+            "inventory": json.loads(row["inventory"] or "[]"),
+        }
+    conn.close()
 
 def save_econ():
-    try:
-        with open(ECON_FILE, "w", encoding="utf-8") as f:
-            json.dump(economy, f)
-    except OSError:
-        pass
+    conn = get_db()
+    for gid, users in economy.items():
+        for uid, e in users.items():
+            conn.execute(
+                "INSERT INTO economy (guild_id, user_id, wallet, bank, last_daily, last_weekly, last_work, last_beg, inventory) "
+                "VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(guild_id, user_id) DO UPDATE SET "
+                "wallet=excluded.wallet, bank=excluded.bank, last_daily=excluded.last_daily, "
+                "last_weekly=excluded.last_weekly, last_work=excluded.last_work, last_beg=excluded.last_beg, "
+                "inventory=excluded.inventory",
+                (int(gid), int(uid), e["wallet"], e["bank"], e["last_daily"], e["last_weekly"],
+                 e["last_work"], e["last_beg"], json.dumps(e["inventory"]))
+            )
+    conn.commit()
+    conn.close()
 
+def load_level_channels():
+    global level_channels
+    level_channels = {}
+    conn = get_db()
+    for row in conn.execute("SELECT guild_id, channel_id FROM level_channels"):
+        level_channels[str(row["guild_id"])] = row["channel_id"]
+    conn.close()
+
+def save_level_channels():
+    conn = get_db()
+    for gid, cid in level_channels.items():
+        conn.execute(
+            "INSERT INTO level_channels (guild_id, channel_id) VALUES (?,?) "
+            "ON CONFLICT(guild_id) DO UPDATE SET channel_id=excluded.channel_id",
+            (int(gid), int(cid))
+        )
+    conn.commit()
+    conn.close()
+
+def load_afk():
+    global afk_users
+    afk_users = {}
+    conn = get_db()
+    for row in conn.execute("SELECT guild_id, user_id, reason, since, old_nick, image_url FROM afk_users"):
+        key = (row["guild_id"], row["user_id"])
+        afk_users[key] = {
+            "reason": row["reason"], "since": row["since"],
+            "old_nick": row["old_nick"], "image_url": row["image_url"]
+        }
+    conn.close()
+
+def save_afk():
+    conn = get_db()
+    conn.execute("DELETE FROM afk_users")
+    for (gid, uid), data in afk_users.items():
+        conn.execute(
+            "INSERT INTO afk_users (guild_id, user_id, reason, since, old_nick, image_url) VALUES (?,?,?,?,?,?)",
+            (int(gid), int(uid), data.get("reason"), data.get("since"), data.get("old_nick"), data.get("image_url"))
+        )
+    conn.commit()
+    conn.close()
 
 def get_econ(gid, uid):
     g = economy.setdefault(str(gid), {})
@@ -120,9 +245,9 @@ def get_econ(gid, uid):
         "inventory": [],
     })
 
-
 START_TIME = time.time()
 
+# --- UTILITY FUNCTIONS ---
 
 def fmt_uptime(seconds):
     days, seconds = divmod(int(seconds), 86400)
@@ -138,77 +263,23 @@ def fmt_uptime(seconds):
     parts.append(f"{secs}s")
     return " ".join(parts)
 
-
 def get_user_entry(guild_id, user_id):
     g = xp_data.setdefault(str(guild_id), {})
     return g.setdefault(str(user_id), {"message_xp": 0, "voice_xp": 0})
 
-
 def add_xp(guild_id, user_id, amount, kind):
     entry = get_user_entry(guild_id, user_id)
     entry[kind] = entry.get(kind, 0) + amount
-
+    save_xp_entry(guild_id, user_id)
 
 def total_xp(entry):
     return entry.get("message_xp", 0) + entry.get("voice_xp", 0)
 
-
 def level_from_xp(xp):
     return int(math.floor(math.sqrt(xp / 100)))
 
-
 def xp_for_level(level):
     return (level ** 2) * 100
-
-
-load_xp()
-load_warnings()
-load_econ()
-
-
-LEVEL_CHANNELS_FILE = "level_channels.json"
-level_channels = {}
-AFK_FILE = "afk.json"
-afk_users = {}
-
-
-def load_level_channels():
-    global level_channels
-    if os.path.exists(LEVEL_CHANNELS_FILE):
-        try:
-            with open(LEVEL_CHANNELS_FILE, "r") as f:
-                level_channels = json.load(f)
-        except (json.JSONDecodeError, OSError):
-            level_channels = {}
-
-
-def save_level_channels():
-    try:
-        with open(LEVEL_CHANNELS_FILE, "w") as f:
-            json.dump(level_channels, f)
-    except OSError:
-        pass
-
-
-def load_afk():
-    global afk_users
-    if os.path.exists(AFK_FILE):
-        try:
-            with open(AFK_FILE, "r") as f:
-                raw = json.load(f)
-            afk_users = {tuple(int(x) for x in k.split(":")): v for k, v in raw.items()}
-        except (json.JSONDecodeError, OSError, ValueError):
-            afk_users = {}
-
-
-def save_afk():
-    try:
-        serial = {f"{g}:{u}": v for (g, u), v in afk_users.items()}
-        with open(AFK_FILE, "w") as f:
-            json.dump(serial, f)
-    except OSError:
-        pass
-
 
 def make_progress_bar(current, total, length=18):
     if total <= 0:
@@ -216,7 +287,6 @@ def make_progress_bar(current, total, length=18):
     pct = max(0.0, min(1.0, current / total))
     filled = int(pct * length)
     return "▰" * filled + "▱" * (length - filled)
-
 
 def humanize_seconds(s):
     s = int(max(0, s))
@@ -231,13 +301,11 @@ def humanize_seconds(s):
     d, h = divmod(h, 24)
     return f"{d}d {h}h"
 
-
 def get_level_channel(guild):
     cid = level_channels.get(str(guild.id))
     if cid is None:
         return None
     return guild.get_channel(int(cid))
-
 
 async def announce_level_up(member, fallback_channel, new_level, source):
     target = get_level_channel(member.guild) or fallback_channel
@@ -263,10 +331,21 @@ async def announce_level_up(member, fallback_channel, new_level, source):
     except (discord.Forbidden, discord.HTTPException):
         pass
 
+def parse_duration(text):
+    units = {"s": 1, "m": 60, "h": 3600, "d": 86400}
+    m = re.match(r"^(\d+)([smhd])$", text.lower())
+    if not m:
+        return None
+    return int(m.group(1)) * units[m.group(2)]
 
+# --- INITIALIZE DATA ---
+load_xp()
+load_warnings()
+load_econ()
 load_level_channels()
 load_afk()
 
+# --- BOT EVENTS ---
 
 @bot.event
 async def on_ready():
@@ -281,7 +360,6 @@ async def on_ready():
                 if not member.bot:
                     voice_sessions[(guild.id, member.id)] = time.time()
 
-
 @bot.event
 async def on_member_join(member):
     try:
@@ -289,51 +367,96 @@ async def on_member_join(member):
     except discord.Forbidden:
         pass
 
-
-@bot.event
+@bot.listen('on_message')
 async def on_message(message):
     if message.author == bot.user or message.author.bot:
         return
 
     if message.guild is not None:
+        # --- COOLER AFK SYSTEM: RETURN FROM AFK ---
         key = (message.guild.id, message.author.id)
-        if key in afk_users and not message.content.startswith(bot.command_prefix + "afk"):
-            data = afk_users.pop(key)
-            save_afk()
-            try:
-                if data.get("old_nick") is not None or message.author.nick and message.author.nick.startswith("[AFK]"):
-                    await message.author.edit(nick=data.get("old_nick"))
-            except (discord.Forbidden, discord.HTTPException):
-                pass
-            try:
-                away = humanize_seconds(time.time() - data.get("since", time.time()))
-                await message.channel.send(
-                    f"👋 Welcome back {message.author.mention}! You were AFK for **{away}**."
-                )
-            except discord.Forbidden:
-                pass
+        if key in afk_users:
+            is_afk_cmd = message.content.startswith(bot.command_prefix + "afk")
+            is_any_cmd = message.content.startswith(bot.command_prefix)
+
+            if not is_afk_cmd:
+                # Any message that isn't $afk → clear AFK state
+                data = afk_users.pop(key)
+                save_afk()
+
+                # Always silently reset nickname and activities
+                try:
+                    if data.get("old_nick") is not None or (message.author.nick and message.author.nick.startswith("💤")):
+                        await message.author.edit(nick=data.get("old_nick"))
+                except (discord.Forbidden, discord.HTTPException):
+                    pass
+
+                try:
+                    new_activities = [a for a in message.author.activities if not isinstance(a, discord.CustomActivity)]
+                    await message.author.edit(activities=new_activities)
+                except Exception:
+                    pass
+
+                # Only send "Welcome Back" embed for regular chat messages, not commands.
+                # Commands already produce their own response — sending the embed too
+                # would make it look like the command responded twice.
+                if not is_any_cmd:
+                    try:
+                        away = humanize_seconds(time.time() - data.get("since", time.time()))
+                        embed = discord.Embed(
+                            title="👋  Welcome Back!",
+                            color=discord.Color.from_rgb(87, 242, 135),
+                        )
+                        embed.set_author(name=message.author.display_name, icon_url=message.author.display_avatar.url)
+                        embed.add_field(name="⏱️ You were away for", value=f"**{away}**", inline=True)
+                        if data.get("reason") and data["reason"] != "AFK":
+                            embed.add_field(name="📝 Your reason was", value=f"*{data['reason']}*", inline=True)
+                        if data.get("image_url"):
+                            embed.set_thumbnail(url=data["image_url"])
+                        embed.set_footer(text="Glad to have you back!")
+                        await message.channel.send(embed=embed)
+                    except discord.Forbidden:
+                        pass
+
+        # --- COOLER AFK SYSTEM: PINGING AN AFK USER ---
         if message.mentions:
             mentioned_msgs = []
+            raw_mentions = re.findall(r'<@!?(\d+)>', message.content)
+
             for u in message.mentions:
                 k = (message.guild.id, u.id)
-                if k in afk_users and u.id != message.author.id:
+                if k in afk_users and u.id != message.author.id and str(u.id) in raw_mentions:
                     info = afk_users[k]
                     away = humanize_seconds(time.time() - info.get("since", time.time()))
-                    mentioned_msgs.append(f"💤 **{u.display_name}** is AFK: *{info['reason']}* — since {away} ago")
-            if mentioned_msgs:
+
+                    ping_embed = discord.Embed(
+                        title="💤  This person is AFK",
+                        color=discord.Color.from_rgb(88, 101, 242),
+                    )
+                    ping_embed.set_author(name=u.display_name, icon_url=u.display_avatar.url)
+                    ping_embed.add_field(name="📝 Reason", value=f"*{info['reason']}*", inline=False)
+                    ping_embed.add_field(name="⏱️ Away for", value=f"**{away}**", inline=True)
+                    ping_embed.add_field(name="🕐 Since", value=f"<t:{int(info.get('since', time.time()))}:R>", inline=True)
+                    if info.get("image_url"):
+                        ping_embed.set_thumbnail(url=info["image_url"])
+                    mentioned_msgs.append(ping_embed)
+
+            for embed in mentioned_msgs:
                 try:
-                    await message.channel.send("\n".join(mentioned_msgs))
+                    await message.channel.send(embed=embed)
                 except discord.Forbidden:
                     pass
 
+    # --- WORD FILTER ---
     if "shit" in message.content.lower():
         try:
             await message.delete()
-            await message.channel.send(f"{message.author.mention} - dont use that word!")
+            await message.channel.send(f"{message.author.mention} - don't use that word!")
         except discord.Forbidden:
             pass
         return
 
+    # --- MINI-GAMES INTERCEPTS ---
     if message.channel.id in number_games and message.content.strip().isdigit():
         game = number_games[message.channel.id]
         guess_val = int(message.content.strip())
@@ -347,7 +470,6 @@ async def on_message(message):
                 f"🎉 {message.author.mention} got it in **{game['tries']}** tries! The number was **{game['number']}**."
             )
             number_games.pop(message.channel.id, None)
-        await bot.process_commands(message)
         return
 
     if message.channel.id in hangman_games and len(message.content.strip()) == 1 and message.content.strip().isalpha():
@@ -373,9 +495,9 @@ async def on_message(message):
                 hangman_games.pop(message.channel.id, None)
             else:
                 await message.channel.send(render_hangman(game))
-        await bot.process_commands(message)
         return
 
+    # --- PASSIVE XP ---
     if message.guild is not None and not message.content.startswith(bot.command_prefix):
         key = (message.guild.id, message.author.id)
         now = time.time()
@@ -391,9 +513,6 @@ async def on_message(message):
             if after_level > before_level:
                 await announce_level_up(message.author, message.channel, after_level, "message")
 
-    await bot.process_commands(message)
-
-
 @bot.event
 async def on_voice_state_update(member, before, after):
     if member.bot:
@@ -404,6 +523,7 @@ async def on_voice_state_update(member, before, after):
     elif before.channel is not None and after.channel is None:
         voice_sessions.pop(key, None)
 
+# --- BACKGROUND TASKS ---
 
 @tasks.loop(minutes=1)
 async def voice_xp_tick():
@@ -432,7 +552,6 @@ async def voice_xp_tick():
                     if after_lvl > before_lvl:
                         await announce_level_up(member, vc, after_lvl, "voice")
 
-
 @tasks.loop(minutes=2)
 async def autosave():
     save_xp()
@@ -441,11 +560,11 @@ async def autosave():
     save_level_channels()
     save_afk()
 
+# --- BASIC COMMANDS ---
 
 @bot.command()
 async def hello(ctx):
     await ctx.send(f"Hello {ctx.author.mention}!")
-
 
 @bot.command()
 async def assign(ctx):
@@ -456,7 +575,6 @@ async def assign(ctx):
     else:
         await ctx.send("Role doesn't exist")
 
-
 @bot.command()
 async def remove(ctx):
     role = discord.utils.get(ctx.guild.roles, name=secret_role)
@@ -466,16 +584,13 @@ async def remove(ctx):
     else:
         await ctx.send("Role doesn't exist")
 
-
 @bot.command()
 async def dm(ctx, *, msg):
     await ctx.author.send(f"You said {msg}")
 
-
 @bot.command()
 async def reply(ctx):
     await ctx.reply("This is a reply to your message!")
-
 
 @bot.command()
 async def poll(ctx, *, question):
@@ -483,7 +598,6 @@ async def poll(ctx, *, question):
     poll_message = await ctx.send(embed=embed)
     await poll_message.add_reaction("👍")
     await poll_message.add_reaction("👎")
-
 
 @bot.command()
 async def serverinfo(ctx):
@@ -499,7 +613,6 @@ async def serverinfo(ctx):
     embed.add_field(name="Channels", value=len(guild.channels), inline=True)
     embed.add_field(name="Created", value=guild.created_at.strftime("%B %d, %Y"), inline=True)
     await ctx.send(embed=embed)
-
 
 @bot.command()
 async def userinfo(ctx, member: discord.Member = None):
@@ -517,7 +630,6 @@ async def userinfo(ctx, member: discord.Member = None):
     embed.add_field(name=f"Roles ({len(roles)})", value=" ".join(roles) if roles else "None", inline=False)
     await ctx.send(embed=embed)
 
-
 @bot.command()
 @commands.has_permissions(manage_messages=True)
 async def clear(ctx, amount: int):
@@ -528,14 +640,14 @@ async def clear(ctx, amount: int):
     confirm = await ctx.send(f"Deleted {len(deleted) - 1} message(s).")
     await confirm.delete(delay=3)
 
-
 @clear.error
 async def clear_error(ctx, error):
     if isinstance(error, commands.MissingPermissions):
         await ctx.send("You need the Manage Messages permission to use this.")
     elif isinstance(error, commands.BadArgument) or isinstance(error, commands.MissingRequiredArgument):
-        await ctx.send("Usage: !clear <number between 1 and 100>")
+        await ctx.send("Usage: $clear <number between 1 and 100>")
 
+# --- LEVELING COMMANDS ---
 
 @bot.command()
 async def rank(ctx, member: discord.Member = None):
@@ -581,7 +693,6 @@ async def rank(ctx, member: discord.Member = None):
     embed.set_footer(text="Keep chatting and chilling in voice to level up!")
     await ctx.send(embed=embed)
 
-
 @bot.command(name="toplevel", aliases=["levels", "topleveler", "topup"])
 async def toplevel(ctx):
     if ctx.guild is None:
@@ -616,7 +727,6 @@ async def toplevel(ctx):
     )
     await ctx.send(embed=embed)
 
-
 @bot.command(name="setlevelchannel", aliases=["levelchannel"])
 @commands.has_permissions(manage_guild=True)
 async def setlevelchannel(ctx, channel: discord.TextChannel = None):
@@ -627,7 +737,6 @@ async def setlevelchannel(ctx, channel: discord.TextChannel = None):
     level_channels[str(ctx.guild.id)] = target.id
     save_level_channels()
     await ctx.send(f"✅ Level-up announcements will now be sent in {target.mention}.")
-
 
 @bot.command(name="removelevelchannel", aliases=["unsetlevelchannel"])
 @commands.has_permissions(manage_guild=True)
@@ -642,7 +751,6 @@ async def removelevelchannel(ctx):
     else:
         await ctx.send("No level channel was set.")
 
-
 @bot.command(aliases=["leaderboard", "lb"])
 async def top(ctx, category: str = "total"):
     if ctx.guild is None:
@@ -651,7 +759,7 @@ async def top(ctx, category: str = "total"):
 
     category = category.lower()
     if category not in ("total", "message", "messages", "text", "voice"):
-        await ctx.send("Usage: `!top [total|message|voice]`")
+        await ctx.send("Usage: `$top [total|message|voice]`")
         return
 
     if category in ("message", "messages", "text"):
@@ -690,12 +798,12 @@ async def top(ctx, category: str = "total"):
     embed.description = "\n".join(lines)
     await ctx.send(embed=embed)
 
+# --- MODERATION COMMANDS ---
 
 @bot.command()
 async def ping(ctx):
     latency_ms = round(bot.latency * 1000)
     await ctx.send(f"Pong! `{latency_ms}ms`")
-
 
 @bot.command()
 async def avatar(ctx, member: discord.Member = None):
@@ -703,7 +811,6 @@ async def avatar(ctx, member: discord.Member = None):
     embed = discord.Embed(title=f"{member.display_name}'s avatar")
     embed.set_image(url=member.display_avatar.url)
     await ctx.send(embed=embed)
-
 
 @bot.command()
 async def botinfo(ctx):
@@ -718,7 +825,6 @@ async def botinfo(ctx):
     embed.add_field(name="Prefix", value=str(bot.command_prefix), inline=True)
     await ctx.send(embed=embed)
 
-
 @bot.command()
 async def channelinfo(ctx, channel: discord.TextChannel = None):
     channel = channel or ctx.channel
@@ -731,7 +837,6 @@ async def channelinfo(ctx, channel: discord.TextChannel = None):
     if getattr(channel, "category", None):
         embed.add_field(name="Category", value=channel.category.name, inline=True)
     await ctx.send(embed=embed)
-
 
 @bot.command(name="roles")
 async def roles_cmd(ctx):
@@ -748,7 +853,6 @@ async def roles_cmd(ctx):
     embed = discord.Embed(title=f"Roles ({len(role_list)})", description=text)
     await ctx.send(embed=embed)
 
-
 @bot.command()
 @commands.has_permissions(manage_messages=True)
 async def say(ctx, *, message: str):
@@ -758,14 +862,12 @@ async def say(ctx, *, message: str):
         pass
     await ctx.send(message)
 
-
 @say.error
 async def say_error(ctx, error):
     if isinstance(error, commands.MissingPermissions):
         await ctx.send("You need the Manage Messages permission to use this.")
     elif isinstance(error, commands.MissingRequiredArgument):
-        await ctx.send("Usage: !say <message>")
-
+        await ctx.send("Usage: $say <message>")
 
 @bot.command()
 @commands.has_permissions(kick_members=True)
@@ -782,7 +884,6 @@ async def kick(ctx, member: discord.Member, *, reason: str = "No reason provided
     except discord.Forbidden:
         await ctx.send("I don't have permission to kick that member.")
 
-
 @kick.error
 async def kick_error(ctx, error):
     if isinstance(error, commands.MissingPermissions):
@@ -790,8 +891,7 @@ async def kick_error(ctx, error):
     elif isinstance(error, commands.MemberNotFound):
         await ctx.send("Member not found.")
     elif isinstance(error, commands.MissingRequiredArgument):
-        await ctx.send("Usage: !kick @member [reason]")
-
+        await ctx.send("Usage: $kick @member [reason]")
 
 @bot.command()
 @commands.has_permissions(ban_members=True)
@@ -808,7 +908,6 @@ async def ban(ctx, member: discord.Member, *, reason: str = "No reason provided"
     except discord.Forbidden:
         await ctx.send("I don't have permission to ban that member.")
 
-
 @ban.error
 async def ban_error(ctx, error):
     if isinstance(error, commands.MissingPermissions):
@@ -816,8 +915,7 @@ async def ban_error(ctx, error):
     elif isinstance(error, commands.MemberNotFound):
         await ctx.send("Member not found.")
     elif isinstance(error, commands.MissingRequiredArgument):
-        await ctx.send("Usage: !ban @member [reason]")
-
+        await ctx.send("Usage: $ban @member [reason]")
 
 @bot.command()
 @commands.has_permissions(ban_members=True)
@@ -831,14 +929,12 @@ async def unban(ctx, user_id: int, *, reason: str = "No reason provided"):
     except discord.Forbidden:
         await ctx.send("I don't have permission to unban users.")
 
-
 @unban.error
 async def unban_error(ctx, error):
     if isinstance(error, commands.MissingPermissions):
         await ctx.send("You need the Ban Members permission.")
     elif isinstance(error, (commands.BadArgument, commands.MissingRequiredArgument)):
-        await ctx.send("Usage: !unban <user_id> [reason]")
-
+        await ctx.send("Usage: $unban <user_id> [reason]")
 
 @bot.command()
 @commands.has_permissions(moderate_members=True)
@@ -853,7 +949,6 @@ async def mute(ctx, member: discord.Member, minutes: int = 10, *, reason: str = 
     except discord.Forbidden:
         await ctx.send("I don't have permission to time out that member.")
 
-
 @mute.error
 async def mute_error(ctx, error):
     if isinstance(error, commands.MissingPermissions):
@@ -861,8 +956,7 @@ async def mute_error(ctx, error):
     elif isinstance(error, commands.MemberNotFound):
         await ctx.send("Member not found.")
     elif isinstance(error, commands.MissingRequiredArgument):
-        await ctx.send("Usage: !mute @member [minutes] [reason]")
-
+        await ctx.send("Usage: $mute @member [minutes] [reason]")
 
 @bot.command()
 @commands.has_permissions(moderate_members=True)
@@ -873,7 +967,6 @@ async def unmute(ctx, member: discord.Member):
     except discord.Forbidden:
         await ctx.send("I don't have permission to remove the timeout.")
 
-
 @unmute.error
 async def unmute_error(ctx, error):
     if isinstance(error, commands.MissingPermissions):
@@ -881,8 +974,7 @@ async def unmute_error(ctx, error):
     elif isinstance(error, commands.MemberNotFound):
         await ctx.send("Member not found.")
     elif isinstance(error, commands.MissingRequiredArgument):
-        await ctx.send("Usage: !unmute @member")
-
+        await ctx.send("Usage: $unmute @member")
 
 @bot.command()
 @commands.has_permissions(kick_members=True)
@@ -900,7 +992,6 @@ async def warn(ctx, member: discord.Member, *, reason: str = "No reason provided
     save_warnings()
     await ctx.send(f"Warned {member.mention}. They now have {len(user_warns)} warning(s). Reason: {reason}")
 
-
 @warn.error
 async def warn_error(ctx, error):
     if isinstance(error, commands.MissingPermissions):
@@ -908,8 +999,7 @@ async def warn_error(ctx, error):
     elif isinstance(error, commands.MemberNotFound):
         await ctx.send("Member not found.")
     elif isinstance(error, commands.MissingRequiredArgument):
-        await ctx.send("Usage: !warn @member [reason]")
-
+        await ctx.send("Usage: $warn @member [reason]")
 
 @bot.command()
 async def warnings(ctx, member: discord.Member = None):
@@ -927,7 +1017,6 @@ async def warnings(ctx, member: discord.Member = None):
         embed.add_field(name=f"#{i} - {when}", value=f"By {mod_name}: {w['reason']}", inline=False)
     await ctx.send(embed=embed)
 
-
 @bot.command(name="clearwarns")
 @commands.has_permissions(kick_members=True)
 async def clearwarns(ctx, member: discord.Member):
@@ -939,23 +1028,21 @@ async def clearwarns(ctx, member: discord.Member):
     else:
         await ctx.send(f"{member.display_name} has no warnings.")
 
+# --- FUN & GAMES ---
 
 @bot.command(name="8ball")
 async def eight_ball(ctx, *, question: str):
     await ctx.send(f"🎱 **Question:** {question}\n**Answer:** {random.choice(EIGHT_BALL_RESPONSES)}")
 
-
 @eight_ball.error
 async def eight_ball_error(ctx, error):
     if isinstance(error, commands.MissingRequiredArgument):
-        await ctx.send("Usage: !8ball <question>")
-
+        await ctx.send("Usage: $8ball <question>")
 
 @bot.command()
 async def coinflip(ctx):
     result = random.choice(["Heads", "Tails"])
     await ctx.send(f"🪙 {result}!")
-
 
 @bot.command()
 async def dice(ctx, sides: int = 6):
@@ -963,7 +1050,6 @@ async def dice(ctx, sides: int = 6):
         await ctx.send("Pick a number of sides between 2 and 1000.")
         return
     await ctx.send(f"🎲 You rolled a **{random.randint(1, sides)}** (d{sides})")
-
 
 @bot.command()
 @commands.has_permissions(manage_nicknames=True)
@@ -977,7 +1063,6 @@ async def nickname(ctx, member: discord.Member, *, new_nick: str = None):
     except discord.Forbidden:
         await ctx.send("I don't have permission to change that nickname.")
 
-
 @nickname.error
 async def nickname_error(ctx, error):
     if isinstance(error, commands.MissingPermissions):
@@ -985,14 +1070,12 @@ async def nickname_error(ctx, error):
     elif isinstance(error, commands.MemberNotFound):
         await ctx.send("Member not found.")
     elif isinstance(error, commands.MissingRequiredArgument):
-        await ctx.send("Usage: !nickname @member [new nickname]  (omit to reset)")
-
+        await ctx.send("Usage: $nickname @member [new nickname]  (omit to reset)")
 
 @bot.command(name="timeout")
 @commands.has_permissions(moderate_members=True)
 async def timeout_cmd(ctx, member: discord.Member, minutes: int = 10, *, reason: str = "No reason provided"):
     await mute(ctx, member, minutes, reason=reason)
-
 
 @bot.command(name="createchannel")
 @commands.has_permissions(manage_channels=True)
@@ -1010,14 +1093,12 @@ async def createchannel(ctx, channel_type: str, *, name: str):
     except discord.Forbidden:
         await ctx.send("I don't have permission to create channels.")
 
-
 @createchannel.error
 async def createchannel_error(ctx, error):
     if isinstance(error, commands.MissingPermissions):
         await ctx.send("You need the Manage Channels permission.")
     elif isinstance(error, commands.MissingRequiredArgument):
-        await ctx.send("Usage: !createchannel <text|voice> <name>")
-
+        await ctx.send("Usage: $createchannel <text|voice> <name>")
 
 @bot.command(name="deletechannel")
 @commands.has_permissions(manage_channels=True)
@@ -1031,12 +1112,10 @@ async def deletechannel(ctx, channel: discord.abc.GuildChannel = None):
     except discord.Forbidden:
         await ctx.send("I don't have permission to delete that channel.")
 
-
 @deletechannel.error
 async def deletechannel_error(ctx, error):
     if isinstance(error, commands.MissingPermissions):
         await ctx.send("You need the Manage Channels permission.")
-
 
 @bot.command(name="addrole")
 @commands.has_permissions(manage_roles=True)
@@ -1053,14 +1132,12 @@ async def addrole(ctx, member: discord.Member, *, role: discord.Role):
     except discord.Forbidden:
         await ctx.send("I don't have permission to add that role.")
 
-
 @addrole.error
 async def addrole_error(ctx, error):
     if isinstance(error, commands.MissingPermissions):
         await ctx.send("You need the Manage Roles permission.")
     elif isinstance(error, (commands.MissingRequiredArgument, commands.RoleNotFound, commands.MemberNotFound)):
-        await ctx.send("Usage: !addrole @member <role name>")
-
+        await ctx.send("Usage: $addrole @member <role name>")
 
 @bot.command(name="removerole")
 @commands.has_permissions(manage_roles=True)
@@ -1077,22 +1154,12 @@ async def removerole(ctx, member: discord.Member, *, role: discord.Role):
     except discord.Forbidden:
         await ctx.send("I don't have permission to remove that role.")
 
-
 @removerole.error
 async def removerole_error(ctx, error):
     if isinstance(error, commands.MissingPermissions):
         await ctx.send("You need the Manage Roles permission.")
     elif isinstance(error, (commands.MissingRequiredArgument, commands.RoleNotFound, commands.MemberNotFound)):
-        await ctx.send("Usage: !removerole @member <role name>")
-
-
-def parse_duration(text):
-    units = {"s": 1, "m": 60, "h": 3600, "d": 86400}
-    m = re.match(r"^(\d+)([smhd])$", text.lower())
-    if not m:
-        return None
-    return int(m.group(1)) * units[m.group(2)]
-
+        await ctx.send("Usage: $removerole @member <role name>")
 
 @bot.command()
 @commands.has_permissions(manage_guild=True)
@@ -1133,20 +1200,18 @@ async def giveaway(ctx, duration: str, *, prize: str):
     winner = random.choice(users)
     await ctx.send(f"🎉 **{winner.mention}** won **{prize}**! Hosted by {ctx.author.mention}.")
 
-
 @giveaway.error
 async def giveaway_error(ctx, error):
     if isinstance(error, commands.MissingPermissions):
         await ctx.send("You need the Manage Server permission to start a giveaway.")
     elif isinstance(error, commands.MissingRequiredArgument):
-        await ctx.send("Usage: !giveaway <duration> <prize>  (e.g. `!giveaway 5m Nitro`)")
-
+        await ctx.send("Usage: $giveaway <duration> <prize>  (e.g. `$giveaway 5m Nitro`)")
 
 @bot.command()
 async def rps(ctx, choice: str = None):
     options = ["rock", "paper", "scissors"]
     if not choice or choice.lower() not in options:
-        await ctx.send("Usage: !rps <rock|paper|scissors>")
+        await ctx.send("Usage: $rps <rock|paper|scissors>")
         return
     user = choice.lower()
     bot_choice = random.choice(options)
@@ -1159,21 +1224,18 @@ async def rps(ctx, choice: str = None):
     emojis = {"rock": "🪨", "paper": "📄", "scissors": "✂️"}
     await ctx.send(f"You: {emojis[user]} {user}\nMe: {emojis[bot_choice]} {bot_choice}\n**{result}**")
 
-
 number_games = {}
-
 
 @bot.command()
 async def guess(ctx):
     if ctx.channel.id in number_games:
-        await ctx.send("A number guessing game is already running here. Type `!stopgame` to end it.")
+        await ctx.send("A number guessing game is already running here. Type `$stopgame` to end it.")
         return
     number_games[ctx.channel.id] = {"number": random.randint(1, 100), "tries": 0, "host": ctx.author.id}
     await ctx.send(
         "🎯 I picked a number between **1** and **100**.\n"
-        "Send your guesses in chat. Type `!stopgame` to give up."
+        "Send your guesses in chat. Type `$stopgame` to give up."
     )
-
 
 @bot.command()
 async def stopgame(ctx):
@@ -1185,7 +1247,6 @@ async def stopgame(ctx):
         await ctx.send(f"Game ended. The word was **{hangman['word']}**.")
     else:
         await ctx.send("No game is running here.")
-
 
 @bot.command()
 async def slot(ctx):
@@ -1200,7 +1261,6 @@ async def slot(ctx):
         result = "💀 No match. Try again!"
     await ctx.send(f"🎰 [ {line} ]\n{result}")
 
-
 TRIVIA_QUESTIONS = [
     ("What is the capital of France?", "paris"),
     ("How many continents are there?", "7"),
@@ -1213,7 +1273,6 @@ TRIVIA_QUESTIONS = [
     ("What is the chemical symbol for gold?", "au"),
     ("What is the tallest mountain in the world?", "everest"),
 ]
-
 
 @bot.command()
 async def trivia(ctx):
@@ -1232,7 +1291,6 @@ async def trivia(ctx):
     except asyncio.TimeoutError:
         await ctx.send(f"⏰ Time's up! The answer was **{answer}**.")
 
-
 HANGMAN_WORDS = [
     "python", "discord", "computer", "elephant", "rainbow",
     "guitar", "mountain", "keyboard", "javascript", "developer",
@@ -1249,7 +1307,6 @@ HANGMAN_STAGES = [
     "```\n  +---+\n  O   |\n /|\\  |\n / \\  |\n     ===```",
 ]
 
-
 def render_hangman(game):
     revealed = " ".join(c if c in game["guessed"] else "_" for c in game["word"])
     wrong = " ".join(sorted(game["wrong"])) or "none"
@@ -1257,48 +1314,74 @@ def render_hangman(game):
         f"{HANGMAN_STAGES[len(game['wrong'])]}\n"
         f"Word: `{revealed}`\n"
         f"Wrong guesses ({len(game['wrong'])}/6): {wrong}\n"
-        f"Type a single letter to guess, or `!stopgame` to give up."
+        f"Type a single letter to guess, or `$stopgame` to give up."
     )
-
 
 @bot.command()
 async def hangman(ctx):
     if ctx.channel.id in hangman_games:
-        await ctx.send("A hangman game is already running here. Use `!stopgame` to end it.")
+        await ctx.send("A hangman game is already running here. Use `$stopgame` to end it.")
         return
     word = random.choice(HANGMAN_WORDS).lower()
     hangman_games[ctx.channel.id] = {"word": word, "guessed": set(), "wrong": set()}
     await ctx.send("🪢 Started a hangman game!\n" + render_hangman(hangman_games[ctx.channel.id]))
 
+# --- MUSIC ---
 
 music_queues = {}
-YDL_OPTS = {
+
+# SoundCloud works reliably on server IPs; YouTube blocks server requests.
+# For direct URLs (YouTube, SC, etc.) we try extraction directly.
+# For search terms we default to SoundCloud search.
+YDL_OPTS_SC = {
     "format": "bestaudio/best",
     "noplaylist": True,
     "quiet": True,
     "no_warnings": True,
-    "default_search": "ytsearch",
+    "default_search": "scsearch",
     "skip_download": True,
     "geo_bypass": True,
     "nocheckcertificate": True,
-    "ignoreerrors": False,
-    "extractor_args": {"youtube": {"player_client": ["android", "web"]}},
+    "ignoreerrors": True,
+    "source_address": "0.0.0.0",
+}
+# Separate opts for direct URL extraction (YouTube, etc.) — no default_search
+YDL_OPTS_URL = {
+    "format": "bestaudio/best",
+    "noplaylist": True,
+    "quiet": True,
+    "no_warnings": True,
+    "skip_download": True,
+    "geo_bypass": True,
+    "nocheckcertificate": True,
+    "ignoreerrors": True,
+    "source_address": "0.0.0.0",
 }
 FFMPEG_OPTS = {
-    "before_options": "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -nostdin",
-    "options": "-vn -loglevel warning",
+    "before_options": (
+        "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 "
+        "-nostdin -analyzeduration 0 -loglevel warning"
+    ),
+    "options": "-vn -bufsize 128k",
 }
 
+def _get_stream_url(info):
+    """Return the best audio stream URL from a yt-dlp info dict."""
+    if not info:
+        return None
+    url = info.get("url")
+    if url:
+        return url
+    for fmt in info.get("formats", []) or []:
+        if fmt.get("acodec", "none") != "none" and fmt.get("url"):
+            return fmt["url"]
+    return None
 
 def _play_next_callback(guild_id, error):
     if error:
-        print(f"Player error: {error}")
-    fut = asyncio.run_coroutine_threadsafe(_play_next(guild_id), bot.loop)
-    try:
-        fut.result()
-    except Exception as e:
-        print(f"play_next error: {e}")
-
+        print(f"[Music] Player error in guild {guild_id}: {error}")
+    # Schedule without blocking — fut.result() can deadlock the callback thread
+    asyncio.run_coroutine_threadsafe(_play_next(guild_id), bot.loop)
 
 async def _play_next(guild_id):
     guild = bot.get_guild(guild_id)
@@ -1306,26 +1389,76 @@ async def _play_next(guild_id):
         return
     queue = music_queues.get(guild_id, [])
     if not queue:
-        await guild.voice_client.disconnect()
+        try:
+            await guild.voice_client.disconnect()
+        except Exception:
+            pass
         return
     track = queue.pop(0)
-    source = discord.FFmpegPCMAudio(track["url"], **FFMPEG_OPTS)
-    guild.voice_client.play(source, after=lambda e: _play_next_callback(guild_id, e))
+    try:
+        source = discord.FFmpegPCMAudio(track["url"], **FFMPEG_OPTS)
+        source = discord.PCMVolumeTransformer(source, volume=0.8)
+        guild.voice_client.play(source, after=lambda e: _play_next_callback(guild_id, e))
+    except Exception as e:
+        print(f"[Music] FFmpeg error: {e}")
+        channel = guild.get_channel(track.get("channel_id"))
+        if channel:
+            try:
+                await channel.send(f"⚠️ Failed to play **{track['title']}**, skipping...")
+            except discord.Forbidden:
+                pass
+        _play_next_callback(guild_id, None)
+        return
     channel = guild.get_channel(track.get("channel_id"))
     if channel:
         try:
-            await channel.send(f"▶️ Now playing: **{track['title']}**")
+            source_tag = track.get("source", "")
+            tag = f" `[{source_tag}]`" if source_tag else ""
+            await channel.send(f"▶️ Now playing: **{track['title']}**{tag}")
         except discord.Forbidden:
             pass
 
+async def _fetch_track(query: str):
+    """
+    Extract track info from yt-dlp.
+    - Raw URLs → try direct extraction
+    - Search terms → SoundCloud search (reliable on server IPs)
+    Returns (info_dict, source_label) or (None, error_str).
+    """
+    import yt_dlp
+    loop = asyncio.get_event_loop()
+    is_url = query.startswith("http://") or query.startswith("https://")
+
+    if is_url:
+        # Try direct URL (YouTube, SoundCloud, etc.)
+        try:
+            with yt_dlp.YoutubeDL(YDL_OPTS_URL) as ydl:
+                info = await loop.run_in_executor(None, lambda: ydl.extract_info(query, download=False))
+            if info and "entries" in info:
+                info = next((e for e in info["entries"] if e), None)
+            if info and _get_stream_url(info):
+                return info, info.get("extractor_host", "direct")
+        except Exception:
+            pass
+        # URL failed (e.g. YouTube blocked) — fall through to SC search using title hint
+        return None, "YouTube and other direct URLs are blocked on this server. Try a SoundCloud link or a search term instead."
+
+    # Search term → SoundCloud
+    sc_query = f"scsearch1:{query}"
+    try:
+        with yt_dlp.YoutubeDL(YDL_OPTS_SC) as ydl:
+            info = await loop.run_in_executor(None, lambda: ydl.extract_info(sc_query, download=False))
+        if info and "entries" in info:
+            info = next((e for e in info["entries"] if e), None)
+        if info and _get_stream_url(info):
+            return info, "SoundCloud"
+    except Exception as e:
+        return None, f"Search failed: {e}"
+
+    return None, "No results found on SoundCloud. Try a different search term or a direct SoundCloud link."
 
 @bot.command()
 async def play(ctx, *, query: str):
-    try:
-        import yt_dlp
-    except ImportError:
-        await ctx.send("Music dependencies aren't installed.")
-        return
     if ctx.author.voice is None or ctx.author.voice.channel is None:
         await ctx.send("Join a voice channel first.")
         return
@@ -1335,53 +1468,40 @@ async def play(ctx, *, query: str):
         try:
             voice = await target_channel.connect(self_deaf=True)
         except Exception as e:
-            await ctx.send(f"Couldn't join voice: {e}")
+            await ctx.send(f"Couldn't join the voice channel: `{e}`")
             return
     elif voice.channel != target_channel:
         await voice.move_to(target_channel)
-    try:
-        await ctx.guild.change_voice_state(channel=target_channel, self_mute=False, self_deaf=True)
-    except Exception:
-        pass
 
-    await ctx.send(f"🔎 Searching for **{query}**...")
-    loop = asyncio.get_event_loop()
-    try:
-        with yt_dlp.YoutubeDL(YDL_OPTS) as ydl:
-            info = await loop.run_in_executor(None, lambda: ydl.extract_info(query, download=False))
-    except Exception as e:
-        await ctx.send(f"Couldn't fetch that track: `{e}`")
-        return
+    is_url = query.startswith("http://") or query.startswith("https://")
+    search_msg = "🔗 Fetching that link..." if is_url else f"🔎 Searching SoundCloud for **{query}**..."
+    status = await ctx.send(search_msg)
+
+    info, source_or_err = await _fetch_track(query)
+
     if info is None:
-        await ctx.send("No results found.")
+        await status.edit(content=f"❌ {source_or_err}")
         return
-    if "entries" in info:
-        entries = [e for e in info["entries"] if e]
-        if not entries:
-            await ctx.send("No results found.")
-            return
-        info = entries[0]
-    stream_url = info.get("url")
+
+    stream_url = _get_stream_url(info)
     if not stream_url:
-        for fmt in info.get("formats", []) or []:
-            if fmt.get("acodec") and fmt.get("acodec") != "none" and fmt.get("url"):
-                stream_url = fmt["url"]
-                break
-    if not stream_url:
-        await ctx.send("Couldn't get a playable audio stream for that track.")
+        await status.edit(content="❌ Couldn't get a playable audio stream for that track.")
         return
+
     track = {
         "title": info.get("title", "Unknown"),
         "url": stream_url,
         "requester_id": ctx.author.id,
         "channel_id": ctx.channel.id,
+        "source": source_or_err,
     }
     music_queues.setdefault(ctx.guild.id, []).append(track)
+    await status.delete()
+
     if not voice.is_playing() and not voice.is_paused():
         await _play_next(ctx.guild.id)
     else:
-        await ctx.send(f"➕ Added to queue: **{track['title']}**")
-
+        await ctx.send(f"➕ Added to queue: **{track['title']}** `[{source_or_err}]`")
 
 @bot.command()
 async def skip(ctx):
@@ -1392,7 +1512,6 @@ async def skip(ctx):
     else:
         await ctx.send("Nothing is playing.")
 
-
 @bot.command()
 async def pause(ctx):
     voice = ctx.guild.voice_client
@@ -1402,7 +1521,6 @@ async def pause(ctx):
     else:
         await ctx.send("Nothing is playing.")
 
-
 @bot.command()
 async def resume(ctx):
     voice = ctx.guild.voice_client
@@ -1411,7 +1529,6 @@ async def resume(ctx):
         await ctx.send("▶️ Resumed.")
     else:
         await ctx.send("Nothing is paused.")
-
 
 @bot.command()
 async def stop(ctx):
@@ -1424,7 +1541,6 @@ async def stop(ctx):
     else:
         await ctx.send("I'm not in a voice channel.")
 
-
 @bot.command(name="queue", aliases=["q"])
 async def queue_cmd(ctx):
     queue = music_queues.get(ctx.guild.id, [])
@@ -1435,7 +1551,6 @@ async def queue_cmd(ctx):
     extra = "" if len(queue) <= 10 else f"\n...and {len(queue) - 10} more"
     embed = discord.Embed(title="🎶 Music Queue", description="\n".join(lines) + extra)
     await ctx.send(embed=embed)
-
 
 @bot.command(name="join")
 async def join_voice(ctx):
@@ -1453,7 +1568,6 @@ async def join_voice(ctx):
         pass
     await ctx.send(f"🎧 Joined **{target.name}** (deafened).")
 
-
 @bot.command(name="leave")
 async def leave_voice(ctx):
     voice = ctx.guild.voice_client
@@ -1464,10 +1578,10 @@ async def leave_voice(ctx):
     else:
         await ctx.send("I'm not in a voice channel.")
 
+# --- SNIPE ---
 
 sniped = {}
 edit_sniped = {}
-
 
 @bot.event
 async def on_message_delete(message):
@@ -1479,7 +1593,6 @@ async def on_message_delete(message):
         "content": message.content or "(empty / non-text content)",
         "time": int(time.time()),
     }
-
 
 @bot.event
 async def on_message_edit(before, after):
@@ -1493,7 +1606,6 @@ async def on_message_edit(before, after):
         "time": int(time.time()),
     }
 
-
 @bot.command()
 async def snipe(ctx):
     s = sniped.get(ctx.channel.id)
@@ -1504,7 +1616,6 @@ async def snipe(ctx):
     embed.set_author(name=s["author"], icon_url=s["author_avatar"])
     embed.set_footer(text=f"Deleted • {time.strftime('%H:%M:%S', time.gmtime(s['time']))} UTC")
     await ctx.send(embed=embed)
-
 
 @bot.command()
 async def editsnipe(ctx):
@@ -1519,48 +1630,41 @@ async def editsnipe(ctx):
     embed.set_footer(text=f"Edited • {time.strftime('%H:%M:%S', time.gmtime(s['time']))} UTC")
     await ctx.send(embed=embed)
 
+# --- TEXT MANIPULATION ---
 
 @bot.command()
 async def reverse(ctx, *, text: str):
     await ctx.send(text[::-1][:2000])
 
-
 @bot.command()
 async def upper(ctx, *, text: str):
     await ctx.send(text.upper()[:2000])
-
 
 @bot.command()
 async def lower(ctx, *, text: str):
     await ctx.send(text.lower()[:2000])
 
-
 @bot.command()
 async def title(ctx, *, text: str):
     await ctx.send(text.title()[:2000])
-
 
 @bot.command()
 async def capitalize(ctx, *, text: str):
     await ctx.send(text.capitalize()[:2000])
 
-
 @bot.command(name="len")
 async def len_cmd(ctx, *, text: str):
     await ctx.send(f"📏 **{len(text)}** characters, **{len(text.split())}** word(s).")
-
 
 @bot.command()
 async def rot13(ctx, *, text: str):
     import codecs
     await ctx.send(codecs.encode(text, "rot_13")[:2000])
 
-
 @bot.command()
 async def base64encode(ctx, *, text: str):
     import base64
     await ctx.send(f"`{base64.b64encode(text.encode()).decode()[:1990]}`")
-
 
 @bot.command()
 async def base64decode(ctx, *, text: str):
@@ -1570,7 +1674,6 @@ async def base64decode(ctx, *, text: str):
         await ctx.send(out[:2000] or "(empty)")
     except Exception:
         await ctx.send("That doesn't look like valid base64.")
-
 
 MORSE = {
     "A": ".-", "B": "-...", "C": "-.-.", "D": "-..", "E": ".", "F": "..-.",
@@ -1583,51 +1686,42 @@ MORSE = {
 }
 INV_MORSE = {v: k for k, v in MORSE.items()}
 
-
 @bot.command()
 async def morse(ctx, *, text: str):
     out = " ".join(MORSE.get(c, "?") for c in text.upper() if c.strip())
     await ctx.send(out[:2000] or "Nothing to encode.")
-
 
 @bot.command()
 async def unmorse(ctx, *, text: str):
     out = "".join(INV_MORSE.get(t, "?") for t in text.split())
     await ctx.send(out[:2000] or "Nothing to decode.")
 
-
 @bot.command()
 async def leetspeak(ctx, *, text: str):
     table = str.maketrans("aeiostlAEIOSTL", "43105714310571")
     await ctx.send(text.translate(table)[:2000])
 
-
 @bot.command()
 async def mock(ctx, *, text: str):
     await ctx.send("".join(c.upper() if i % 2 else c.lower() for i, c in enumerate(text))[:2000])
-
 
 @bot.command()
 async def uwu(ctx, *, text: str):
     out = text.translate(str.maketrans("rlRL", "wwWW"))
     await ctx.send((out + " uwu")[:2000])
 
-
 @bot.command()
 async def owoify(ctx, *, text: str):
     out = text.translate(str.maketrans("rlRL", "wwWW"))
     await ctx.send((out + " OwO")[:2000])
 
-
 @bot.command()
 async def clap(ctx, *, text: str):
     await ctx.send(" 👏 ".join(text.split())[:2000])
 
-
 @bot.command()
 async def stretch(ctx, *, text: str):
     await ctx.send(" ".join(text)[:2000])
-
 
 @bot.command()
 async def vapor(ctx, *, text: str):
@@ -1635,13 +1729,11 @@ async def vapor(ctx, *, text: str):
     table[" "] = "  "
     await ctx.send("".join(table.get(c, c) for c in text)[:2000])
 
-
 @bot.command()
 async def bubble(ctx, *, text: str):
     src = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
     dst = "ⓐⓑⓒⓓⓔⓕⓖⓗⓘⓙⓚⓛⓜⓝⓞⓟⓠⓡⓢⓣⓤⓥⓦⓧⓨⓩⒶⒷⒸⒹⒺⒻⒼⒽⒾⒿⓀⓁⓂⓃⓄⓅⓆⓇⓈⓉⓊⓋⓌⓍⓎⓏ"
     await ctx.send(text.translate(str.maketrans(src, dst))[:2000])
-
 
 @bot.command()
 async def emojify(ctx, *, text: str):
@@ -1657,24 +1749,21 @@ async def emojify(ctx, *, text: str):
     msg = " ".join(out)
     await ctx.send(msg[:2000] or "(nothing)")
 
-
 import hashlib
-
 
 @bot.command()
 async def md5(ctx, *, text: str):
     await ctx.send(f"`{hashlib.md5(text.encode()).hexdigest()}`")
 
-
 @bot.command()
 async def sha256(ctx, *, text: str):
     await ctx.send(f"`{hashlib.sha256(text.encode()).hexdigest()}`")
-
 
 @bot.command()
 async def sha1(ctx, *, text: str):
     await ctx.send(f"`{hashlib.sha1(text.encode()).hexdigest()}`")
 
+# --- MATH ---
 
 @bot.command()
 async def calc(ctx, *, expr: str):
@@ -1687,21 +1776,17 @@ async def calc(ctx, *, expr: str):
     except Exception as e:
         await ctx.send(f"Error: {e}")
 
-
 @bot.command()
 async def add(ctx, a: float, b: float):
     await ctx.send(f"{a} + {b} = **{a + b}**")
-
 
 @bot.command()
 async def sub(ctx, a: float, b: float):
     await ctx.send(f"{a} − {b} = **{a - b}**")
 
-
 @bot.command()
 async def mul(ctx, a: float, b: float):
     await ctx.send(f"{a} × {b} = **{a * b}**")
-
 
 @bot.command()
 async def div(ctx, a: float, b: float):
@@ -1710,14 +1795,12 @@ async def div(ctx, a: float, b: float):
         return
     await ctx.send(f"{a} ÷ {b} = **{a / b}**")
 
-
 @bot.command()
 async def mod(ctx, a: int, b: int):
     if b == 0:
         await ctx.send("Cannot mod by zero.")
         return
     await ctx.send(f"{a} mod {b} = **{a % b}**")
-
 
 @bot.command(name="pow")
 async def pow_cmd(ctx, a: float, b: float):
@@ -1726,7 +1809,6 @@ async def pow_cmd(ctx, a: float, b: float):
     except OverflowError:
         await ctx.send("Result too large.")
 
-
 @bot.command()
 async def sqrt(ctx, n: float):
     if n < 0:
@@ -1734,11 +1816,9 @@ async def sqrt(ctx, n: float):
         return
     await ctx.send(f"√{n} = **{math.sqrt(n)}**")
 
-
 @bot.command(name="abs")
 async def abs_cmd(ctx, n: float):
     await ctx.send(f"|{n}| = **{n if n >= 0 else -n}**")
-
 
 @bot.command()
 async def factorial(ctx, n: int):
@@ -1746,7 +1826,6 @@ async def factorial(ctx, n: int):
         await ctx.send("Pick a number between 0 and 100.")
         return
     await ctx.send(f"{n}! = **{math.factorial(n)}**")
-
 
 @bot.command()
 async def fib(ctx, n: int):
@@ -1760,7 +1839,6 @@ async def fib(ctx, n: int):
     if len(s) > 1900:
         s = s[:1900] + "..."
     await ctx.send(f"fib({n}) = **{s}**")
-
 
 @bot.command()
 async def isprime(ctx, n: int):
@@ -1779,11 +1857,9 @@ async def isprime(ctx, n: int):
             return
     await ctx.send(f"{n} is prime.")
 
-
 @bot.command()
 async def gcd(ctx, a: int, b: int):
     await ctx.send(f"gcd({a}, {b}) = **{math.gcd(a, b)}**")
-
 
 @bot.command()
 async def lcm(ctx, a: int, b: int):
@@ -1792,7 +1868,6 @@ async def lcm(ctx, a: int, b: int):
         return
     await ctx.send(f"lcm({a}, {b}) = **{abs(a * b) // math.gcd(a, b)}**")
 
-
 @bot.command()
 async def percent(ctx, value: float, total: float):
     if total == 0:
@@ -1800,46 +1875,39 @@ async def percent(ctx, value: float, total: float):
         return
     await ctx.send(f"{value} / {total} = **{value / total * 100:.2f}%**")
 
+# --- CONVERSIONS ---
 
 @bot.command()
 async def c2f(ctx, c: float):
     await ctx.send(f"{c}°C = **{c * 9 / 5 + 32:.2f}°F**")
 
-
 @bot.command()
 async def f2c(ctx, f: float):
     await ctx.send(f"{f}°F = **{(f - 32) * 5 / 9:.2f}°C**")
-
 
 @bot.command()
 async def km2mi(ctx, km: float):
     await ctx.send(f"{km} km = **{km * 0.621371:.3f} mi**")
 
-
 @bot.command()
 async def mi2km(ctx, mi: float):
     await ctx.send(f"{mi} mi = **{mi * 1.60934:.3f} km**")
-
 
 @bot.command()
 async def kg2lb(ctx, kg: float):
     await ctx.send(f"{kg} kg = **{kg * 2.20462:.3f} lb**")
 
-
 @bot.command()
 async def lb2kg(ctx, lb: float):
     await ctx.send(f"{lb} lb = **{lb * 0.453592:.3f} kg**")
-
 
 @bot.command()
 async def m2ft(ctx, m: float):
     await ctx.send(f"{m} m = **{m * 3.28084:.3f} ft**")
 
-
 @bot.command()
 async def ft2m(ctx, ft: float):
     await ctx.send(f"{ft} ft = **{ft * 0.3048:.3f} m**")
-
 
 @bot.command()
 async def bin2dec(ctx, b: str):
@@ -1848,11 +1916,9 @@ async def bin2dec(ctx, b: str):
     except ValueError:
         await ctx.send("That's not valid binary.")
 
-
 @bot.command()
 async def dec2bin(ctx, n: int):
     await ctx.send(f"{n} = `{bin(n)[2:] if n >= 0 else '-' + bin(n)[3:]}`")
-
 
 @bot.command()
 async def hex2dec(ctx, h: str):
@@ -1861,11 +1927,9 @@ async def hex2dec(ctx, h: str):
     except ValueError:
         await ctx.send("That's not valid hex.")
 
-
 @bot.command()
 async def dec2hex(ctx, n: int):
     await ctx.send(f"{n} = `{hex(n)[2:].upper() if n >= 0 else '-' + hex(n)[3:].upper()}`")
-
 
 @bot.command()
 async def oct2dec(ctx, o: str):
@@ -1874,11 +1938,11 @@ async def oct2dec(ctx, o: str):
     except ValueError:
         await ctx.send("That's not valid octal.")
 
-
 @bot.command()
 async def dec2oct(ctx, n: int):
     await ctx.send(f"{n} = `{oct(n)[2:] if n >= 0 else '-' + oct(n)[3:]}`")
 
+# --- RANDOM & PICK ---
 
 @bot.command()
 async def choose(ctx, *, options: str):
@@ -1888,7 +1952,6 @@ async def choose(ctx, *, options: str):
         return
     await ctx.send(f"🎯 I choose: **{random.choice(items)}**")
 
-
 @bot.command()
 async def shuffle(ctx, *, items: str):
     arr = [s.strip() for s in items.split(",") if s.strip()]
@@ -1897,7 +1960,6 @@ async def shuffle(ctx, *, items: str):
         return
     random.shuffle(arr)
     await ctx.send(", ".join(arr)[:2000])
-
 
 @bot.command()
 async def password(ctx, length: int = 16):
@@ -1913,14 +1975,12 @@ async def password(ctx, length: int = 16):
     except discord.Forbidden:
         await ctx.send("Open your DMs so I can send your password privately.")
 
-
 @bot.command()
 async def color(ctx):
     rgb = (random.randint(0, 255), random.randint(0, 255), random.randint(0, 255))
     hexv = "{:02X}{:02X}{:02X}".format(*rgb)
     embed = discord.Embed(title=f"#{hexv}", description=f"RGB({rgb[0]}, {rgb[1]}, {rgb[2]})", color=int(hexv, 16))
     await ctx.send(embed=embed)
-
 
 @bot.command()
 async def rng(ctx, low: int = 1, high: int = 100):
@@ -1929,11 +1989,9 @@ async def rng(ctx, low: int = 1, high: int = 100):
         return
     await ctx.send(f"🎲 {random.randint(low, high)}")
 
-
 @bot.command()
 async def rate(ctx, *, thing: str):
     await ctx.send(f"I rate **{thing}** a **{random.randint(1, 10)}/10**.")
-
 
 @bot.command()
 async def ship(ctx, a: discord.Member, b: discord.Member):
@@ -1942,11 +2000,9 @@ async def ship(ctx, a: discord.Member, b: discord.Member):
     name = (a.display_name[:4] + b.display_name[-4:]).capitalize()
     await ctx.send(f"💕 **{a.display_name} + {b.display_name}** = **{name}**\n[{'█' * bars}{'░' * (10 - bars)}] **{pct}%**")
 
-
 @bot.command()
 async def decide(ctx, *, question: str):
     await ctx.send(random.choice(["✅ Yes.", "❌ No.", "🤔 Maybe.", "💯 Definitely.", "🚫 Absolutely not.", "⏳ Ask later."]))
-
 
 WYR = [
     "have super strength or super speed?",
@@ -1958,11 +2014,9 @@ WYR = [
     "fight 100 duck-sized horses or 1 horse-sized duck?",
 ]
 
-
 @bot.command()
 async def wyr(ctx):
     await ctx.send(f"❓ Would you rather **{random.choice(WYR)}**")
-
 
 THIS_OR_THAT = [
     ("Pizza", "Burgers"), ("Cats", "Dogs"), ("Coffee", "Tea"),
@@ -1970,30 +2024,27 @@ THIS_OR_THAT = [
     ("Sweet", "Salty"), ("Day", "Night"), ("Texting", "Calling"),
 ]
 
-
 @bot.command()
 async def thisorthat(ctx):
     a, b = random.choice(THIS_OR_THAT)
     await ctx.send(f"⚖️ **{a}** or **{b}**?")
 
+# --- TIME & DATE ---
 
 @bot.command(name="time")
 async def time_cmd(ctx):
     now = datetime.datetime.utcnow()
     await ctx.send(f"🕒 UTC time: **{now.strftime('%H:%M:%S')}**")
 
-
 @bot.command()
 async def date(ctx):
     now = datetime.datetime.utcnow()
     await ctx.send(f"📅 UTC date: **{now.strftime('%A, %B %d, %Y')}**")
 
-
 @bot.command()
 async def timestamp(ctx):
     t = int(time.time())
     await ctx.send(f"⏱️ Unix timestamp: **{t}** (`<t:{t}:F>`)")
-
 
 @bot.command()
 async def age(ctx, year: int):
@@ -2003,17 +2054,14 @@ async def age(ctx, year: int):
         return
     await ctx.send(f"You're about **{cur - year}** years old.")
 
-
 @bot.command()
 async def weekday(ctx):
     days = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
     await ctx.send(f"📆 Today (UTC) is **{days[datetime.datetime.utcnow().weekday()]}**.")
 
-
 @bot.command()
 async def uptime(ctx):
     await ctx.send(f"⏱️ Uptime: **{fmt_uptime(time.time() - START_TIME)}**")
-
 
 @bot.command()
 async def remindme(ctx, duration: str, *, message: str):
@@ -2027,7 +2075,6 @@ async def remindme(ctx, duration: str, *, message: str):
         await ctx.send(f"⏰ {ctx.author.mention} reminder: {message}")
     except discord.HTTPException:
         pass
-
 
 @bot.command()
 async def countdown(ctx, n: int = 5):
@@ -2047,43 +2094,37 @@ async def countdown(ctx, n: int = 5):
     except discord.HTTPException:
         pass
 
+# --- SERVER STATS ---
 
 @bot.command()
 async def membercount(ctx):
     await ctx.send(f"👥 **{ctx.guild.member_count}** members")
-
 
 @bot.command()
 async def humancount(ctx):
     n = sum(1 for m in ctx.guild.members if not m.bot)
     await ctx.send(f"👤 **{n}** humans")
 
-
 @bot.command()
 async def botcount(ctx):
     n = sum(1 for m in ctx.guild.members if m.bot)
     await ctx.send(f"🤖 **{n}** bots")
 
-
 @bot.command()
 async def channelcount(ctx):
     await ctx.send(f"📺 **{len(ctx.guild.channels)}** total channels")
-
 
 @bot.command()
 async def textchannels(ctx):
     await ctx.send(f"💬 **{len(ctx.guild.text_channels)}** text channels")
 
-
 @bot.command()
 async def voicechannels(ctx):
     await ctx.send(f"🎙️ **{len(ctx.guild.voice_channels)}** voice channels")
 
-
 @bot.command()
 async def rolecount(ctx):
     await ctx.send(f"🏷️ **{len(ctx.guild.roles)}** roles")
-
 
 @bot.command()
 async def emojis(ctx):
@@ -2095,22 +2136,18 @@ async def emojis(ctx):
     extra = "" if len(e) <= 30 else f"\n...and {len(e) - 30} more"
     await ctx.send(text + extra)
 
-
 @bot.command()
 async def emojicount(ctx):
     await ctx.send(f"😀 **{len(ctx.guild.emojis)}** custom emojis")
-
 
 @bot.command()
 async def boostcount(ctx):
     await ctx.send(f"🚀 Boost level **{ctx.guild.premium_tier}** with **{ctx.guild.premium_subscription_count}** boosts")
 
-
 @bot.command()
 async def owner(ctx):
     o = ctx.guild.owner
     await ctx.send(f"👑 Server owner: {o.mention if o else 'unknown'}")
-
 
 @bot.command()
 async def oldestmember(ctx):
@@ -2121,7 +2158,6 @@ async def oldestmember(ctx):
     m = min(members, key=lambda x: x.joined_at)
     await ctx.send(f"🕰️ Oldest member: {m.mention} (joined {m.joined_at.strftime('%Y-%m-%d')})")
 
-
 @bot.command()
 async def newestmember(ctx):
     members = [m for m in ctx.guild.members if not m.bot and m.joined_at]
@@ -2130,7 +2166,6 @@ async def newestmember(ctx):
         return
     m = max(members, key=lambda x: x.joined_at)
     await ctx.send(f"🌱 Newest member: {m.mention} (joined {m.joined_at.strftime('%Y-%m-%d')})")
-
 
 @bot.command()
 async def servericon(ctx):
@@ -2141,7 +2176,6 @@ async def servericon(ctx):
     else:
         await ctx.send("This server has no icon.")
 
-
 @bot.command()
 async def serverbanner(ctx):
     if ctx.guild.banner:
@@ -2151,6 +2185,7 @@ async def serverbanner(ctx):
     else:
         await ctx.send("This server has no banner.")
 
+# --- USER STATS ---
 
 @bot.command()
 async def userbanner(ctx, member: discord.Member = None):
@@ -2163,7 +2198,6 @@ async def userbanner(ctx, member: discord.Member = None):
     else:
         await ctx.send(f"{member.display_name} has no banner set.")
 
-
 @bot.command()
 async def joinposition(ctx, member: discord.Member = None):
     member = member or ctx.author
@@ -2174,29 +2208,24 @@ async def joinposition(ctx, member: discord.Member = None):
     pos = members.index(member) + 1 if member in members else "?"
     await ctx.send(f"{member.mention} joined as member **#{pos}**")
 
-
 @bot.command()
 async def accountage(ctx, member: discord.Member = None):
     member = member or ctx.author
     days = (datetime.datetime.now(datetime.timezone.utc) - member.created_at).days
     await ctx.send(f"{member.mention}'s account is **{days}** days old.")
 
-
 @bot.command()
 async def myid(ctx):
     await ctx.send(f"Your ID: `{ctx.author.id}`")
-
 
 @bot.command(name="mention")
 async def mention_cmd(ctx, member: discord.Member):
     await ctx.send(f"`{member.mention}`")
 
-
 @bot.command()
 async def myroles(ctx):
     roles = [r.mention for r in ctx.author.roles if r.name != "@everyone"]
     await ctx.send("Your roles: " + (", ".join(roles) if roles else "none"))
-
 
 @bot.command()
 async def perms(ctx, member: discord.Member = None):
@@ -2207,11 +2236,11 @@ async def perms(ctx, member: discord.Member = None):
         (", ".join(perms_list[:25]) + ("..." if len(perms_list) > 25 else "") if perms_list else "none")
     )
 
-
 @bot.command()
 async def isbot(ctx, member: discord.Member):
     await ctx.send(f"{'🤖 Yes, ' + member.display_name + ' is a bot.' if member.bot else '👤 No, ' + member.display_name + ' is human.'}")
 
+# --- CHANNEL MANAGEMENT ---
 
 @bot.command()
 @commands.has_permissions(manage_channels=True)
@@ -2221,7 +2250,6 @@ async def lock(ctx):
     await ctx.channel.set_permissions(ctx.guild.default_role, overwrite=overwrite)
     await ctx.send("🔒 Channel locked.")
 
-
 @bot.command()
 @commands.has_permissions(manage_channels=True)
 async def unlock(ctx):
@@ -2229,7 +2257,6 @@ async def unlock(ctx):
     overwrite.send_messages = None
     await ctx.channel.set_permissions(ctx.guild.default_role, overwrite=overwrite)
     await ctx.send("🔓 Channel unlocked.")
-
 
 @bot.command()
 @commands.has_permissions(manage_channels=True)
@@ -2240,7 +2267,6 @@ async def slowmode(ctx, seconds: int):
     await ctx.channel.edit(slowmode_delay=seconds)
     await ctx.send(f"🐌 Slowmode set to **{seconds}s**.")
 
-
 @bot.command()
 @commands.has_permissions(manage_channels=True)
 async def renamechannel(ctx, *, name: str):
@@ -2248,13 +2274,11 @@ async def renamechannel(ctx, *, name: str):
     await ctx.channel.edit(name=name)
     await ctx.send(f"Renamed `#{old}` to `#{name}`.")
 
-
 @bot.command()
 @commands.has_permissions(manage_channels=True)
 async def settopic(ctx, *, topic: str):
     await ctx.channel.edit(topic=topic)
     await ctx.send("📝 Topic updated.")
-
 
 @bot.command()
 @commands.has_permissions(manage_channels=True)
@@ -2264,7 +2288,6 @@ async def hidechannel(ctx):
     await ctx.channel.set_permissions(ctx.guild.default_role, overwrite=overwrite)
     await ctx.send("🙈 Channel hidden from @everyone.")
 
-
 @bot.command()
 @commands.has_permissions(manage_channels=True)
 async def showchannel(ctx):
@@ -2272,7 +2295,6 @@ async def showchannel(ctx):
     overwrite.view_channel = None
     await ctx.channel.set_permissions(ctx.guild.default_role, overwrite=overwrite)
     await ctx.send("👀 Channel visible.")
-
 
 @bot.command()
 @commands.has_permissions(manage_channels=True)
@@ -2283,6 +2305,7 @@ async def nuke(ctx):
     await ctx.channel.delete()
     await new_ch.send(f"💥 Channel nuked by {ctx.author.mention}!")
 
+# --- VOICE MANAGEMENT ---
 
 @bot.command()
 @commands.has_permissions(mute_members=True)
@@ -2290,13 +2313,11 @@ async def vcmute(ctx, member: discord.Member):
     await member.edit(mute=True)
     await ctx.send(f"🔇 VC-muted {member.mention}.")
 
-
 @bot.command()
 @commands.has_permissions(mute_members=True)
 async def vcunmute(ctx, member: discord.Member):
     await member.edit(mute=False)
     await ctx.send(f"🔊 VC-unmuted {member.mention}.")
-
 
 @bot.command()
 @commands.has_permissions(deafen_members=True)
@@ -2304,13 +2325,11 @@ async def vcdeafen(ctx, member: discord.Member):
     await member.edit(deafen=True)
     await ctx.send(f"🔇 Deafened {member.mention}.")
 
-
 @bot.command()
 @commands.has_permissions(deafen_members=True)
 async def vcundeafen(ctx, member: discord.Member):
     await member.edit(deafen=False)
     await ctx.send(f"🔉 Undeafened {member.mention}.")
-
 
 @bot.command()
 @commands.has_permissions(move_members=True)
@@ -2318,44 +2337,7 @@ async def vcdisconnect(ctx, member: discord.Member):
     await member.move_to(None)
     await ctx.send(f"⛔ Disconnected {member.mention} from voice.")
 
-
-REACTIONS = [
-    ("hug", "🤗", "hugs"),
-    ("kiss", "💋", "kisses"),
-    ("slap", "👋", "slaps"),
-    ("punch", "👊", "punches"),
-    ("pat", "🫳", "pats"),
-    ("bonk", "🔨", "bonks"),
-    ("dance", "💃", "dances with"),
-    ("cry", "😭", "cries on"),
-    ("laugh", "🤣", "laughs at"),
-    ("wave", "👋", "waves at"),
-    ("highfive", "🙌", "high-fives"),
-    ("cuddle", "🥰", "cuddles"),
-    ("blush", "😊", "blushes at"),
-    ("wink", "😉", "winks at"),
-    ("lick", "👅", "licks"),
-    ("poke", "👉", "pokes"),
-    ("salute", "🫡", "salutes"),
-    ("glare", "😠", "glares at"),
-    ("smile", "😊", "smiles at"),
-    ("applaud", "👏", "applauds"),
-]
-
-
-def make_reaction(name, emoji, action):
-    @bot.command(name=name)
-    async def _react(ctx, member: discord.Member = None):
-        if member is None or member == ctx.author:
-            await ctx.send(f"{emoji} {ctx.author.mention} {action} themselves.")
-        else:
-            await ctx.send(f"{emoji} {ctx.author.mention} {action} {member.mention}.")
-    _react.__name__ = f"reaction_{name}"
-
-
-for _n, _e, _a in REACTIONS:
-    make_reaction(_n, _e, _a)
-
+# --- QUOTES, JOKES, ETC ---
 
 JOKES = [
     "Why don't scientists trust atoms? Because they make up everything!",
@@ -2434,59 +2416,48 @@ MOTIVATE = [
     "Difficulty is the price of mastery. Push through.",
 ]
 
-
 @bot.command()
 async def joke(ctx):
     await ctx.send(random.choice(JOKES))
-
 
 @bot.command()
 async def dadjoke(ctx):
     await ctx.send(random.choice(DAD_JOKES))
 
-
 @bot.command()
 async def fact(ctx):
     await ctx.send(f"💡 {random.choice(FACTS)}")
-
 
 @bot.command()
 async def quote(ctx):
     await ctx.send(f"💬 {random.choice(QUOTES)}")
 
-
 @bot.command()
 async def advice(ctx):
     await ctx.send(f"📌 {random.choice(ADVICE)}")
 
-
 @bot.command()
 async def fortune(ctx):
     await ctx.send(f"🥠 {random.choice(FORTUNES)}")
-
 
 @bot.command()
 async def compliment(ctx, member: discord.Member = None):
     target = member or ctx.author
     await ctx.send(f"{target.mention} {random.choice(COMPLIMENTS)}")
 
-
 @bot.command()
 async def roast(ctx, member: discord.Member = None):
     target = member or ctx.author
     await ctx.send(f"{target.mention} {random.choice(ROASTS)}")
-
 
 @bot.command()
 async def pickup(ctx, member: discord.Member = None):
     target = member or ctx.author
     await ctx.send(f"{target.mention} → {random.choice(PICKUPS)}")
 
-
 @bot.command()
 async def motivate(ctx):
     await ctx.send(f"💪 {random.choice(MOTIVATE)}")
-
 
 @bot.command()
 async def highlow(ctx):
@@ -2508,7 +2479,6 @@ async def highlow(ctx):
     except asyncio.TimeoutError:
         await ctx.send(f"⏰ Time's up! It was **{n}**.")
 
-
 @bot.command()
 async def russianroulette(ctx):
     chamber = random.randint(1, 6)
@@ -2516,7 +2486,6 @@ async def russianroulette(ctx):
         await ctx.send(f"💥 BANG! {ctx.author.mention} loses.")
     else:
         await ctx.send(f"🔫 *click* — safe ({6 - chamber} chambers until reset).")
-
 
 TRUTHS = [
     "What's a secret you've never told anyone here?",
@@ -2547,27 +2516,22 @@ RIDDLES = [
     ("What gets wetter the more it dries?", "towel"),
 ]
 
-
 @bot.command()
 async def truth(ctx):
     await ctx.send(f"💭 {random.choice(TRUTHS)}")
-
 
 @bot.command()
 async def dare(ctx):
     await ctx.send(f"🎯 {random.choice(DARES)}")
 
-
 @bot.command()
 async def neverhaveiever(ctx):
     await ctx.send(random.choice(NHIE))
-
 
 @bot.command()
 async def riddle(ctx):
     q, a = random.choice(RIDDLES)
     await ctx.send(f"🧩 {q}\n||Answer: **{a}**||")
-
 
 @bot.command()
 async def mathquiz(ctx):
@@ -2589,7 +2553,6 @@ async def mathquiz(ctx):
     except asyncio.TimeoutError:
         await ctx.send(f"⏰ Time's up! Answer was **{answer}**.")
 
-
 @bot.command()
 async def lottery(ctx):
     if random.randint(1, 100) == 1:
@@ -2597,14 +2560,12 @@ async def lottery(ctx):
     else:
         await ctx.send(f"😔 No luck this time, {ctx.author.mention}. Try again!")
 
-
 SCRAMBLE_WORDS = [
     "python", "discord", "umbrella", "computer", "rainbow",
     "keyboard", "elephant", "developer", "mountain", "guitar",
     "library", "internet", "chocolate",
 ]
 scramble_games = {}
-
 
 @bot.command()
 async def scramble(ctx):
@@ -2631,31 +2592,26 @@ async def scramble(ctx):
     finally:
         scramble_games.pop(ctx.channel.id, None)
 
-
 def make_dice(sides):
     @bot.command(name=f"d{sides}")
     async def _dcmd(ctx):
         await ctx.send(f"🎲 d{sides}: **{random.randint(1, sides)}**")
     _dcmd.__name__ = f"d{sides}_cmd"
 
-
 for _s in (4, 8, 10, 12, 20, 100):
     make_dice(_s)
 
-
 CARDS = [f"{r}{s}" for r in ["A", "2", "3", "4", "5", "6", "7", "8", "9", "10", "J", "Q", "K"] for s in ["♠", "♥", "♦", "♣"]]
-
 
 @bot.command()
 async def card(ctx):
     await ctx.send(f"🃏 You drew: **{random.choice(CARDS)}**")
 
-
 @bot.command()
 async def rpsls(ctx, choice: str = None):
     options = ["rock", "paper", "scissors", "lizard", "spock"]
     if not choice or choice.lower() not in options:
-        await ctx.send("Usage: `!rpsls <rock|paper|scissors|lizard|spock>`")
+        await ctx.send("Usage: `$rpsls <rock|paper|scissors|lizard|spock>`")
         return
     user = choice.lower()
     bot_choice = random.choice(options)
@@ -2674,6 +2630,7 @@ async def rpsls(ctx, choice: str = None):
         result = "I win! 🤖"
     await ctx.send(f"You: **{user}**\nMe: **{bot_choice}**\n{result}")
 
+# --- ECONOMY ---
 
 @bot.command()
 async def balance(ctx, member: discord.Member = None):
@@ -2684,7 +2641,6 @@ async def balance(ctx, member: discord.Member = None):
     embed.add_field(name="🏦 Bank", value=f"{e['bank']:,}", inline=True)
     embed.add_field(name="Total", value=f"{e['wallet'] + e['bank']:,}", inline=True)
     await ctx.send(embed=embed)
-
 
 @bot.command()
 async def daily(ctx):
@@ -2700,7 +2656,6 @@ async def daily(ctx):
     save_econ()
     await ctx.send(f"💰 You got **{amount}** coins!")
 
-
 @bot.command()
 async def weekly(ctx):
     e = get_econ(ctx.guild.id, ctx.author.id)
@@ -2715,12 +2670,10 @@ async def weekly(ctx):
     save_econ()
     await ctx.send(f"💰 You got **{amount}** coins!")
 
-
 JOBS = [
     ("programmer", 200, 600), ("chef", 100, 400), ("driver", 80, 300),
     ("doctor", 300, 800), ("artist", 50, 500), ("teacher", 100, 400),
 ]
-
 
 @bot.command()
 async def work(ctx):
@@ -2737,7 +2690,6 @@ async def work(ctx):
     save_econ()
     await ctx.send(f"💼 You worked as a **{job}** and earned **{amount}** coins.")
 
-
 @bot.command()
 async def beg(ctx):
     e = get_econ(ctx.guild.id, ctx.author.id)
@@ -2753,7 +2705,6 @@ async def beg(ctx):
         await ctx.send("Nobody gave you anything 😔")
     else:
         await ctx.send(f"🥺 You got **{amount}** coins.")
-
 
 @bot.command()
 async def gamble(ctx, amount: int):
@@ -2772,7 +2723,6 @@ async def gamble(ctx, amount: int):
         e["wallet"] -= amount
         save_econ()
         await ctx.send(f"💸 You lost **{amount}** coins. New balance: **{e['wallet']:,}**.")
-
 
 @bot.command()
 async def give(ctx, member: discord.Member, amount: int):
@@ -2795,7 +2745,6 @@ async def give(ctx, member: discord.Member, amount: int):
     save_econ()
     await ctx.send(f"💸 Gave **{amount}** coins to {member.mention}.")
 
-
 @bot.command()
 async def deposit(ctx, amount: str):
     e = get_econ(ctx.guild.id, ctx.author.id)
@@ -2815,7 +2764,6 @@ async def deposit(ctx, amount: str):
     save_econ()
     await ctx.send(f"🏦 Deposited **{amt}** coins.")
 
-
 @bot.command()
 async def withdraw(ctx, amount: str):
     e = get_econ(ctx.guild.id, ctx.author.id)
@@ -2834,7 +2782,6 @@ async def withdraw(ctx, amount: str):
     e["wallet"] += amt
     save_econ()
     await ctx.send(f"💵 Withdrew **{amt}** coins.")
-
 
 @bot.command()
 async def rob(ctx, member: discord.Member):
@@ -2861,7 +2808,6 @@ async def rob(ctx, member: discord.Member):
         save_econ()
         await ctx.send(f"🚓 You got caught and paid a fine of **{fine}** coins.")
 
-
 @bot.command()
 async def richest(ctx):
     g = economy.get(str(ctx.guild.id), {})
@@ -2883,7 +2829,6 @@ async def richest(ctx):
     embed = discord.Embed(title="💰 Richest members", description="\n".join(lines), color=discord.Color.gold())
     await ctx.send(embed=embed)
 
-
 SHOP = [
     {"name": "fish", "price": 50, "emoji": "🐟"},
     {"name": "sword", "price": 500, "emoji": "⚔️"},
@@ -2894,22 +2839,20 @@ SHOP = [
     {"name": "rose", "price": 75, "emoji": "🌹"},
 ]
 
-
 @bot.command()
 async def shop(ctx):
     embed = discord.Embed(title="🛒 Shop", color=discord.Color.green())
     for item in SHOP:
         embed.add_field(name=f"{item['emoji']} {item['name']}", value=f"{item['price']:,} coins", inline=True)
-    embed.set_footer(text="Buy with !buy <item> • Sell with !sell <item>")
+    embed.set_footer(text="Buy with $buy <item> • Sell with $sell <item>")
     await ctx.send(embed=embed)
-
 
 @bot.command()
 async def buy(ctx, *, item: str):
     item = item.lower()
     found = next((i for i in SHOP if i["name"] == item), None)
     if not found:
-        await ctx.send("Item not in shop. Use `!shop`.")
+        await ctx.send("Item not in shop. Use `$shop`.")
         return
     e = get_econ(ctx.guild.id, ctx.author.id)
     if e["wallet"] < found["price"]:
@@ -2919,7 +2862,6 @@ async def buy(ctx, *, item: str):
     e["inventory"].append(found["name"])
     save_econ()
     await ctx.send(f"✅ Bought {found['emoji']} **{found['name']}**.")
-
 
 @bot.command()
 async def sell(ctx, *, item: str):
@@ -2935,7 +2877,6 @@ async def sell(ctx, *, item: str):
     save_econ()
     await ctx.send(f"💸 Sold **{item}** for **{price}** coins.")
 
-
 @bot.command()
 async def inventory(ctx, member: discord.Member = None):
     target = member or ctx.author
@@ -2950,6 +2891,7 @@ async def inventory(ctx, member: discord.Member = None):
     embed = discord.Embed(title=f"🎒 {target.display_name}'s inventory", description=text, color=discord.Color.dark_gold())
     await ctx.send(embed=embed)
 
+# --- EXTRA UTILITY ---
 
 @bot.command()
 async def firstmessage(ctx):
@@ -2957,7 +2899,6 @@ async def firstmessage(ctx):
         await ctx.send(f"📜 First message in #{ctx.channel.name}: {m.jump_url}")
         return
     await ctx.send("No messages found.")
-
 
 @bot.command(name="embed")
 async def embed_cmd(ctx, *, content: str):
@@ -2968,13 +2909,11 @@ async def embed_cmd(ctx, *, content: str):
     embed.set_footer(text=f"by {ctx.author.display_name}")
     await ctx.send(embed=embed)
 
-
 @bot.command()
 async def vote(ctx, *, question: str):
     msg = await ctx.send(f"📊 **{question}**")
     for emo in ("👍", "👎", "🤷"):
         await msg.add_reaction(emo)
-
 
 @bot.command()
 async def suggest(ctx, *, suggestion: str):
@@ -2984,66 +2923,110 @@ async def suggest(ctx, *, suggestion: str):
     for emo in ("👍", "👎"):
         await msg.add_reaction(emo)
 
+# --- THE COOLER AFK COMMAND ---
 
 @bot.command()
 async def afk(ctx, *, reason: str = "AFK"):
     if ctx.guild is None:
         await ctx.send("AFK only works in a server.")
         return
+
     key = (ctx.guild.id, ctx.author.id)
+    now = time.time()
+    if key in afk_cooldowns and (now - afk_cooldowns[key]) < 60:
+        remaining = int(60 - (now - afk_cooldowns[key]))
+        embed = discord.Embed(
+            title="⏰ Slow down!",
+            description=f"You can change your AFK status again in **{remaining}s**.",
+            color=discord.Color.red()
+        )
+        await ctx.send(embed=embed)
+        return
+
     old_nick = ctx.author.nick
-    new = f"[AFK] {ctx.author.display_name}"[:32]
+
+    new_nick = f"💤 {ctx.author.display_name}"[:32]
     try:
-        await ctx.author.edit(nick=new)
+        await ctx.author.edit(nick=new_nick)
     except (discord.Forbidden, discord.HTTPException):
         pass
-    afk_users[key] = {"reason": reason, "since": time.time(), "old_nick": old_nick}
-    save_afk()
-    embed = discord.Embed(
-        description=f"💤 {ctx.author.mention} is now **AFK**\n📝 *{reason}*",
-        color=discord.Color.dark_grey(),
-    )
-    embed.set_footer(text="I'll let people know when they ping you. Send any message to come back.")
-    await ctx.send(embed=embed)
 
+    image_url = None
+    if ctx.message.attachments:
+        for att in ctx.message.attachments:
+            if att.content_type and "image" in att.content_type:
+                image_url = att.url
+                break
+
+    try:
+        status_text = f"$afk {reason}"[:128]
+        new_activities = [discord.CustomActivity(name=status_text)]
+        for a in ctx.author.activities:
+            if not isinstance(a, discord.CustomActivity):
+                new_activities.append(a)
+        await ctx.author.edit(activities=new_activities)
+    except Exception:
+        pass
+
+    afk_since = time.time()
+    afk_users[key] = {
+        "reason": reason,
+        "since": afk_since,
+        "old_nick": old_nick,
+        "image_url": image_url
+    }
+    afk_cooldowns[key] = now
+    save_afk()
+
+    afk_moods = ["🌙", "😴", "💤", "🛌", "🎧", "🌌", "☕", "🔇"]
+    mood = random.choice(afk_moods)
+
+    embed = discord.Embed(
+        title=f"{mood}  Gone AFK",
+        color=discord.Color.from_rgb(88, 101, 242),
+        timestamp=datetime.datetime.utcfromtimestamp(afk_since)
+    )
+    embed.set_author(name=ctx.author.display_name, icon_url=ctx.author.display_avatar.url)
+    embed.add_field(name="📝 Reason", value=f"*{reason}*", inline=False)
+    embed.add_field(name="🕐 AFK Since", value=f"<t:{int(afk_since)}:R>", inline=True)
+    embed.add_field(name="🔔 Pings?", value="I'll notify others who ping you", inline=True)
+    if image_url:
+        embed.set_image(url=image_url)
+    else:
+        embed.set_thumbnail(url=ctx.author.display_avatar.url)
+    embed.set_footer(text="Send any message to come back • Your nickname & status are updated")
+    await ctx.send(embed=embed)
 
 @bot.command()
 async def github(ctx, user: str):
     await ctx.send(f"🐙 https://github.com/{user}")
-
 
 @bot.command()
 async def youtube(ctx, *, query: str):
     q = query.replace(" ", "+")
     await ctx.send(f"▶️ https://www.youtube.com/results?search_query={q}")
 
-
 @bot.command()
 async def google(ctx, *, query: str):
     q = query.replace(" ", "+")
     await ctx.send(f"🔎 https://www.google.com/search?q={q}")
-
 
 @bot.command()
 async def lmgtfy(ctx, *, query: str):
     q = query.replace(" ", "+")
     await ctx.send(f"https://lmgtfy.app/?q={q}")
 
-
 @bot.command()
 async def serverid(ctx):
     await ctx.send(f"Server ID: `{ctx.guild.id}`")
-
 
 @bot.command()
 async def channelid(ctx):
     await ctx.send(f"Channel ID: `{ctx.channel.id}`")
 
-
 @bot.command()
 async def messageid(ctx):
     await ctx.send(f"Your message ID: `{ctx.message.id}`")
-
 
 @bot.command()
 async def invite(ctx):
@@ -3053,7 +3036,6 @@ async def invite(ctx):
     except discord.Forbidden:
         await ctx.send("I don't have permission to create invites.")
 
-
 @bot.command()
 async def about(ctx):
     embed = discord.Embed(
@@ -3061,10 +3043,9 @@ async def about(ctx):
         description="A multipurpose Discord bot built with discord.py — moderation, leveling, fun, games, music, economy and more.",
         color=discord.Color.blurple(),
     )
-    embed.add_field(name="Commands", value="Use `!help` to see them all.", inline=False)
+    embed.add_field(name="Commands", value="Use `$help` to see them all.", inline=False)
     embed.add_field(name="Uptime", value=fmt_uptime(time.time() - START_TIME), inline=False)
     await ctx.send(embed=embed)
-
 
 @bot.command()
 async def coinstreak(ctx):
@@ -3076,268 +3057,268 @@ async def coinstreak(ctx):
     flips.append("Tails")
     await ctx.send(f"🪙 Heads streak: **{streak}**\n" + " → ".join(flips))
 
+# --- HELP COMMAND ---
 
 HELP_CATEGORIES = [
     ("📊 Leveling & XP", [
-        ("!rank [@member]", "Show level, XP, progress bar, and server rank."),
-        ("!top / !leaderboard / !lb", "Top 10 by total XP."),
-        ("!top message", "Top 10 by message XP."),
-        ("!top voice", "Top 10 by voice XP."),
-        ("!toplevel / !levels", "Top 10 level climbers with progress bars."),
-        ("!setlevelchannel [#channel]", "Send level-up announcements to a channel. (Manage Server)"),
-        ("!removelevelchannel", "Disable a fixed level-up channel. (Manage Server)"),
+        ("$rank [@member]", "Show level, XP, progress bar, and server rank."),
+        ("$top / $leaderboard / $lb", "Top 10 by total XP."),
+        ("$top message", "Top 10 by message XP."),
+        ("$top voice", "Top 10 by voice XP."),
+        ("$toplevel / $levels", "Top 10 level climbers with progress bars."),
+        ("$setlevelchannel [#channel]", "Send level-up announcements to a channel. (Manage Server)"),
+        ("$removelevelchannel", "Disable a fixed level-up channel. (Manage Server)"),
     ]),
     ("🛡️ Moderation", [
-        ("!kick @member [reason]", "Kick a member. (Kick Members)"),
-        ("!ban @member [reason]", "Ban a member. (Ban Members)"),
-        ("!unban <user_id> [reason]", "Unban by user ID. (Ban Members)"),
-        ("!mute / !timeout @member [min] [reason]", "Timeout a member. (Moderate Members)"),
-        ("!unmute @member", "Remove a timeout. (Moderate Members)"),
-        ("!warn @member [reason]", "Warn a member. (Kick Members)"),
-        ("!warnings [@member]", "Show a member's warnings."),
-        ("!clearwarns @member", "Clear warnings. (Kick Members)"),
-        ("!clear <1-100>", "Bulk delete messages. (Manage Messages)"),
+        ("$kick @member [reason]", "Kick a member. (Kick Members)"),
+        ("$ban @member [reason]", "Ban a member. (Ban Members)"),
+        ("$unban <user_id> [reason]", "Unban by user ID. (Ban Members)"),
+        ("$mute / $timeout @member [min] [reason]", "Timeout a member. (Moderate Members)"),
+        ("$unmute @member", "Remove a timeout. (Moderate Members)"),
+        ("$warn @member [reason]", "Warn a member. (Kick Members)"),
+        ("$warnings [@member]", "Show a member's warnings."),
+        ("$clearwarns @member", "Clear warnings. (Kick Members)"),
+        ("$clear <1-100>", "Bulk delete messages. (Manage Messages)"),
     ]),
     ("⚙️ Server & Channel Management", [
-        ("!nickname @member [nick]", "Change/reset nickname. (Manage Nicknames)"),
-        ("!createchannel <text|voice> <name>", "Create a channel. (Manage Channels)"),
-        ("!deletechannel [#channel]", "Delete a channel. (Manage Channels)"),
-        ("!addrole @member <role>", "Give a role. (Manage Roles)"),
-        ("!removerole @member <role>", "Remove a role. (Manage Roles)"),
-        ("!giveaway <duration> <prize>", "Start a giveaway. (Manage Server)"),
-        ("!lock", "Lock the channel for @everyone. (Manage Channels)"),
-        ("!unlock", "Unlock the channel. (Manage Channels)"),
-        ("!slowmode <seconds>", "Set channel slowmode. (Manage Channels)"),
-        ("!renamechannel <name>", "Rename this channel. (Manage Channels)"),
-        ("!settopic <text>", "Set channel topic. (Manage Channels)"),
-        ("!hidechannel", "Hide channel from @everyone. (Manage Channels)"),
-        ("!showchannel", "Reveal channel to @everyone. (Manage Channels)"),
-        ("!nuke", "Clone+delete channel to clear it. (Manage Channels)"),
+        ("$nickname @member [nick]", "Change/reset nickname. (Manage Nicknames)"),
+        ("$createchannel <text|voice> <name>", "Create a channel. (Manage Channels)"),
+        ("$deletechannel [#channel]", "Delete a channel. (Manage Channels)"),
+        ("$addrole @member <role>", "Give a role. (Manage Roles)"),
+        ("$removerole @member <role>", "Remove a role. (Manage Roles)"),
+        ("$giveaway <duration> <prize>", "Start a giveaway. (Manage Server)"),
+        ("$lock", "Lock the channel for @everyone. (Manage Channels)"),
+        ("$unlock", "Unlock the channel. (Manage Channels)"),
+        ("$slowmode <seconds>", "Set channel slowmode. (Manage Channels)"),
+        ("$renamechannel <name>", "Rename this channel. (Manage Channels)"),
+        ("$settopic <text>", "Set channel topic. (Manage Channels)"),
+        ("$hidechannel", "Hide channel from @everyone. (Manage Channels)"),
+        ("$showchannel", "Reveal channel to @everyone. (Manage Channels)"),
+        ("$nuke", "Clone+delete channel to clear it. (Manage Channels)"),
     ]),
     ("🔇 Voice Management", [
-        ("!vcmute @member", "Server-mute in voice. (Mute Members)"),
-        ("!vcunmute @member", "Server-unmute in voice. (Mute Members)"),
-        ("!vcdeafen @member", "Server-deafen in voice. (Deafen Members)"),
-        ("!vcundeafen @member", "Server-undeafen in voice. (Deafen Members)"),
-        ("!vcdisconnect @member", "Disconnect from voice. (Move Members)"),
+        ("$vcmute @member", "Server-mute in voice. (Mute Members)"),
+        ("$vcunmute @member", "Server-unmute in voice. (Mute Members)"),
+        ("$vcdeafen @member", "Server-deafen in voice. (Deafen Members)"),
+        ("$vcundeafen @member", "Server-undeafen in voice. (Deafen Members)"),
+        ("$vcdisconnect @member", "Disconnect from voice. (Move Members)"),
     ]),
     ("ℹ️ Info & Utility", [
-        ("!ping", "Show bot latency."),
-        ("!botinfo", "Show bot stats."),
-        ("!serverinfo", "Show server info."),
-        ("!userinfo [@member]", "Show user info."),
-        ("!channelinfo [#channel]", "Show channel info."),
-        ("!avatar [@member]", "Show a user's avatar."),
-        ("!roles", "List all server roles."),
-        ("!say <message>", "Bot repeats your message. (Manage Messages)"),
-        ("!dm <message>", "Bot DMs you what you said."),
-        ("!reply", "Bot replies to your message."),
-        ("!hello", "Friendly greeting."),
-        ("!about", "About this bot."),
-        ("!invite", "Create a 1-hour, 1-use invite."),
-        ("!serverid", "Show this server's ID."),
-        ("!channelid", "Show this channel's ID."),
-        ("!messageid", "Show your message's ID."),
-        ("!firstmessage", "Jump-link to the first message in this channel."),
-        ("!snipe", "Show the last deleted message in this channel."),
-        ("!editsnipe", "Show the last edited message in this channel."),
-        ("!embed <title> | <desc>", "Send a fancy embed message."),
-        ("!vote <question>", "Create a 👍/👎/🤷 vote."),
-        ("!suggest <text>", "Post a suggestion embed for voting."),
-        ("!afk [reason]", "Mark yourself as AFK with a [AFK] nickname tag."),
-        ("!github <user>", "Link to a GitHub profile."),
-        ("!youtube <query>", "YouTube search link."),
-        ("!google <query>", "Google search link."),
-        ("!lmgtfy <query>", "LMGTFY search link."),
+        ("$ping", "Show bot latency."),
+        ("$botinfo", "Show bot stats."),
+        ("$serverinfo", "Show server info."),
+        ("$userinfo [@member]", "Show user info."),
+        ("$channelinfo [#channel]", "Show channel info."),
+        ("$avatar [@member]", "Show a user's avatar."),
+        ("$roles", "List all server roles."),
+        ("$say <message>", "Bot repeats your message. (Manage Messages)"),
+        ("$dm <message>", "Bot DMs you what you said."),
+        ("$reply", "Bot replies to your message."),
+        ("$hello", "Friendly greeting."),
+        ("$about", "About this bot."),
+        ("$invite", "Create a 1-hour, 1-use invite."),
+        ("$serverid", "Show this server's ID."),
+        ("$channelid", "Show this channel's ID."),
+        ("$messageid", "Show your message's ID."),
+        ("$firstmessage", "Jump-link to the first message in this channel."),
+        ("$snipe", "Show the last deleted message in this channel."),
+        ("$editsnipe", "Show the last edited message in this channel."),
+        ("$embed <title> | <desc>", "Send a fancy embed message."),
+        ("$vote <question>", "Create a 👍/👎/🤷 vote."),
+        ("$suggest <text>", "Post a suggestion embed for voting."),
+        ("$afk [reason]", "Mark yourself as AFK. Supports image attachments!"),
+        ("$github <user>", "Link to a GitHub profile."),
+        ("$youtube <query>", "YouTube search link."),
+        ("$google <query>", "Google search link."),
+        ("$lmgtfy <query>", "LMGTFY search link."),
     ]),
     ("📈 Server Stats", [
-        ("!membercount", "Total members."),
-        ("!humancount", "Number of human members."),
-        ("!botcount", "Number of bot members."),
-        ("!channelcount", "Total channels."),
-        ("!textchannels", "Number of text channels."),
-        ("!voicechannels", "Number of voice channels."),
-        ("!rolecount", "Number of roles."),
-        ("!emojicount", "Number of custom emojis."),
-        ("!emojis", "Show up to 30 server emojis."),
-        ("!boostcount", "Boost level + boost count."),
-        ("!owner", "Show the server owner."),
-        ("!oldestmember", "Earliest non-bot member who joined."),
-        ("!newestmember", "Most recent non-bot member who joined."),
-        ("!servericon", "Show server icon."),
-        ("!serverbanner", "Show server banner."),
+        ("$membercount", "Total members."),
+        ("$humancount", "Number of human members."),
+        ("$botcount", "Number of bot members."),
+        ("$channelcount", "Total channels."),
+        ("$textchannels", "Number of text channels."),
+        ("$voicechannels", "Number of voice channels."),
+        ("$rolecount", "Number of roles."),
+        ("$emojicount", "Number of custom emojis."),
+        ("$emojis", "Show up to 30 server emojis."),
+        ("$boostcount", "Boost level + boost count."),
+        ("$owner", "Show the server owner."),
+        ("$oldestmember", "Earliest non-bot member who joined."),
+        ("$newestmember", "Most recent non-bot member who joined."),
+        ("$servericon", "Show server icon."),
+        ("$serverbanner", "Show server banner."),
     ]),
     ("👤 User Stats", [
-        ("!userbanner [@member]", "Show a user's profile banner."),
-        ("!joinposition [@member]", "Show join order position."),
-        ("!accountage [@member]", "How old the account is in days."),
-        ("!myid", "Show your user ID."),
-        ("!mention @member", "Show the raw mention syntax."),
-        ("!myroles", "List your roles."),
-        ("!perms [@member]", "List a member's permissions."),
-        ("!isbot @member", "Check if a member is a bot."),
+        ("$userbanner [@member]", "Show a user's profile banner."),
+        ("$joinposition [@member]", "Show join order position."),
+        ("$accountage [@member]", "How old the account is in days."),
+        ("$myid", "Show your user ID."),
+        ("$mention @member", "Show the raw mention syntax."),
+        ("$myroles", "List your roles."),
+        ("$perms [@member]", "List a member's permissions."),
+        ("$isbot @member", "Check if a member is a bot."),
     ]),
     ("👥 Roles", [
-        ("!assign", f"Give yourself the {secret_role} role."),
-        ("!remove", f"Remove the {secret_role} role."),
-        ("!secret", f"{secret_role}-only command."),
+        ("$assign", f"Give yourself the {secret_role} role."),
+        ("$remove", f"Remove the {secret_role} role."),
+        ("$secret", f"{secret_role}-only command."),
     ]),
     ("💰 Economy", [
-        ("!balance [@member]", "Show wallet + bank balance."),
-        ("!daily", "Claim daily coins (24h cooldown)."),
-        ("!weekly", "Claim weekly coins (7d cooldown)."),
-        ("!work", "Work a job for coins (1h cooldown)."),
-        ("!beg", "Beg for coins (1m cooldown)."),
-        ("!gamble <amount>", "Gamble coins (~45% win)."),
-        ("!give @member <amount>", "Give a member coins from your wallet."),
-        ("!deposit <amount|all>", "Move coins from wallet to bank."),
-        ("!withdraw <amount|all>", "Move coins from bank to wallet."),
-        ("!rob @member", "Try to rob a member."),
-        ("!richest", "Top 10 richest members."),
-        ("!shop", "Show the shop."),
-        ("!buy <item>", "Buy an item from the shop."),
-        ("!sell <item>", "Sell an item from your inventory."),
-        ("!inventory [@member]", "Show inventory."),
+        ("$balance [@member]", "Show wallet + bank balance."),
+        ("$daily", "Claim daily coins (24h cooldown)."),
+        ("$weekly", "Claim weekly coins (7d cooldown)."),
+        ("$work", "Work a job for coins (1h cooldown)."),
+        ("$beg", "Beg for coins (1m cooldown)."),
+        ("$gamble <amount>", "Gamble coins (~45% win)."),
+        ("$give @member <amount>", "Give a member coins from your wallet."),
+        ("$deposit <amount|all>", "Move coins from wallet to bank."),
+        ("$withdraw <amount|all>", "Move coins from bank to wallet."),
+        ("$rob @member", "Try to rob a member."),
+        ("$richest", "Top 10 richest members."),
+        ("$shop", "Show the shop."),
+        ("$buy <item>", "Buy an item from the shop."),
+        ("$sell <item>", "Sell an item from your inventory."),
+        ("$inventory [@member]", "Show inventory."),
     ]),
     ("🎮 Games & Fun", [
-        ("!8ball <question>", "Ask the magic 8-ball."),
-        ("!coinflip", "Flip a coin."),
-        ("!coinstreak", "How long can heads streak go?"),
-        ("!dice [sides]", "Roll a die (default 6)."),
-        ("!d4 / !d8 / !d10 / !d12 / !d20 / !d100", "Roll a specific-sided die."),
-        ("!card", "Draw a random playing card."),
-        ("!poll <question>", "Create a 👍/👎 poll."),
-        ("!rps <rock|paper|scissors>", "Rock paper scissors vs the bot."),
-        ("!rpsls <choice>", "Rock paper scissors lizard spock."),
-        ("!guess", "Start a 1-100 number guessing game."),
-        ("!highlow", "Single-shot higher/lower guess."),
-        ("!hangman", "Start a hangman game."),
-        ("!scramble", "Unscramble a word in 30s."),
-        ("!trivia", "Random trivia question."),
-        ("!mathquiz", "Random math problem."),
-        ("!riddle", "Get a riddle (with hidden answer)."),
-        ("!slot", "Spin the slot machine."),
-        ("!lottery", "1-in-100 lottery roll."),
-        ("!russianroulette", "Spin the chamber. Maybe pull the trigger."),
-        ("!truth", "Random truth question."),
-        ("!dare", "Random dare."),
-        ("!neverhaveiever", "Random NHIE prompt."),
-        ("!wyr", "Would you rather."),
-        ("!thisorthat", "This or that."),
-        ("!stopgame", "End the current game in this channel."),
+        ("$8ball <question>", "Ask the magic 8-ball."),
+        ("$coinflip", "Flip a coin."),
+        ("$coinstreak", "How long can heads streak go?"),
+        ("$dice [sides]", "Roll a die (default 6)."),
+        ("$d4 / $d8 / $d10 / $d12 / $d20 / $d100", "Roll a specific-sided die."),
+        ("$card", "Draw a random playing card."),
+        ("$poll <question>", "Create a 👍/👎 poll."),
+        ("$rps <rock|paper|scissors>", "Rock paper scissors vs the bot."),
+        ("$rpsls <choice>", "Rock paper scissors lizard spock."),
+        ("$guess", "Start a 1-100 number guessing game."),
+        ("$highlow", "Single-shot higher/lower guess."),
+        ("$hangman", "Start a hangman game."),
+        ("$scramble", "Unscramble a word in 30s."),
+        ("$trivia", "Random trivia question."),
+        ("$mathquiz", "Random math problem."),
+        ("$riddle", "Get a riddle (with hidden answer)."),
+        ("$slot", "Spin the slot machine."),
+        ("$lottery", "1-in-100 lottery roll."),
+        ("$russianroulette", "Spin the chamber. Maybe pull the trigger."),
+        ("$truth", "Random truth question."),
+        ("$dare", "Random dare."),
+        ("$neverhaveiever", "Random NHIE prompt."),
+        ("$wyr", "Would you rather."),
+        ("$thisorthat", "This or that."),
+        ("$stopgame", "End the current game in this channel."),
     ]),
     ("🎵 Music", [
-        ("!play <url or search>", "Play / queue a song from YouTube."),
-        ("!skip", "Skip the current song."),
-        ("!pause / !resume", "Pause or resume playback."),
-        ("!stop", "Stop the music and disconnect."),
-        ("!queue / !q", "Show the queue."),
-        ("!join / !leave", "Make the bot join or leave voice."),
+        ("$play <url or search>", "Play / queue a song from YouTube."),
+        ("$skip", "Skip the current song."),
+        ("$pause / $resume", "Pause or resume playback."),
+        ("$stop", "Stop the music and disconnect."),
+        ("$queue / $q", "Show the queue."),
+        ("$join / $leave", "Make the bot join or leave voice."),
     ]),
     ("🔤 Text & Formatting", [
-        ("!reverse <text>", "Reverse text."),
-        ("!upper <text>", "UPPERCASE text."),
-        ("!lower <text>", "lowercase text."),
-        ("!title <text>", "Title Case text."),
-        ("!capitalize <text>", "Capitalize the first letter."),
-        ("!len <text>", "Count chars and words."),
-        ("!rot13 <text>", "ROT13 cipher."),
-        ("!base64encode <text>", "Encode text to base64."),
-        ("!base64decode <text>", "Decode base64 to text."),
-        ("!morse <text>", "Encode text to morse."),
-        ("!unmorse <code>", "Decode morse to text."),
-        ("!leetspeak <text>", "Convert to 1337 5p34k."),
-        ("!mock <text>", "sPoNgEbOb mOcK case."),
-        ("!uwu <text>", "uwu-ify text."),
-        ("!owoify <text>", "OwO-ify text."),
-        ("!clap <text>", "Add 👏 between 👏 words."),
-        ("!stretch <text>", "S t r e t c h text."),
-        ("!vapor <text>", "Ｆｕｌｌ-ｗｉｄｔｈ text."),
-        ("!bubble <text>", "Ⓑⓤⓑⓑⓛⓔ text."),
-        ("!emojify <text>", "Regional indicator emoji text."),
-        ("!md5 <text>", "MD5 hash of text."),
-        ("!sha1 <text>", "SHA-1 hash of text."),
-        ("!sha256 <text>", "SHA-256 hash of text."),
+        ("$reverse <text>", "Reverse text."),
+        ("$upper <text>", "UPPERCASE text."),
+        ("$lower <text>", "lowercase text."),
+        ("$title <text>", "Title Case text."),
+        ("$capitalize <text>", "Capitalize the first letter."),
+        ("$len <text>", "Count chars and words."),
+        ("$rot13 <text>", "ROT13 cipher."),
+        ("$base64encode <text>", "Encode text to base64."),
+        ("$base64decode <text>", "Decode base64 to text."),
+        ("$morse <text>", "Encode text to morse."),
+        ("$unmorse <code>", "Decode morse to text."),
+        ("$leetspeak <text>", "Convert to 1337 5p34k."),
+        ("$mock <text>", "sPoNgEbOb mOcK case."),
+        ("$uwu <text>", "uwu-ify text."),
+        ("$owoify <text>", "OwO-ify text."),
+        ("$clap <text>", "Add 👏 between 👏 words."),
+        ("$stretch <text>", "S t r e t c h text."),
+        ("$vapor <text>", "Ｆｕｌｌ-ｗｉｄｔｈ text."),
+        ("$bubble <text>", "Ⓑⓤⓑⓑⓛⓔ text."),
+        ("$emojify <text>", "Regional indicator emoji text."),
+        ("$md5 <text>", "MD5 hash of text."),
+        ("$sha1 <text>", "SHA-1 hash of text."),
+        ("$sha256 <text>", "SHA-256 hash of text."),
     ]),
     ("🧮 Math", [
-        ("!calc <expr>", "Evaluate a basic math expression."),
-        ("!add <a> <b>", "a + b."),
-        ("!sub <a> <b>", "a − b."),
-        ("!mul <a> <b>", "a × b."),
-        ("!div <a> <b>", "a ÷ b."),
-        ("!mod <a> <b>", "a mod b."),
-        ("!pow <a> <b>", "a raised to the b."),
-        ("!sqrt <n>", "Square root of n."),
-        ("!abs <n>", "Absolute value of n."),
-        ("!factorial <n>", "n! (0-100)."),
-        ("!fib <n>", "n-th Fibonacci number (0-1000)."),
-        ("!isprime <n>", "Check if n is prime."),
-        ("!gcd <a> <b>", "Greatest common divisor."),
-        ("!lcm <a> <b>", "Least common multiple."),
-        ("!percent <value> <total>", "value as % of total."),
+        ("$calc <expr>", "Evaluate a basic math expression."),
+        ("$add <a> <b>", "a + b."),
+        ("$sub <a> <b>", "a − b."),
+        ("$mul <a> <b>", "a × b."),
+        ("$div <a> <b>", "a ÷ b."),
+        ("$mod <a> <b>", "a mod b."),
+        ("$pow <a> <b>", "a raised to the b."),
+        ("$sqrt <n>", "Square root of n."),
+        ("$abs <n>", "Absolute value of n."),
+        ("$factorial <n>", "n! (0-100)."),
+        ("$fib <n>", "n-th Fibonacci number (0-1000)."),
+        ("$isprime <n>", "Check if n is prime."),
+        ("$gcd <a> <b>", "Greatest common divisor."),
+        ("$lcm <a> <b>", "Least common multiple."),
+        ("$percent <value> <total>", "value as % of total."),
     ]),
     ("🔁 Conversions", [
-        ("!c2f <c> / !f2c <f>", "Celsius ↔ Fahrenheit."),
-        ("!km2mi <km> / !mi2km <mi>", "Kilometers ↔ miles."),
-        ("!kg2lb <kg> / !lb2kg <lb>", "Kilograms ↔ pounds."),
-        ("!m2ft <m> / !ft2m <ft>", "Meters ↔ feet."),
-        ("!bin2dec <bin> / !dec2bin <n>", "Binary ↔ decimal."),
-        ("!hex2dec <hex> / !dec2hex <n>", "Hex ↔ decimal."),
-        ("!oct2dec <oct> / !dec2oct <n>", "Octal ↔ decimal."),
+        ("$c2f <c> / $f2c <f>", "Celsius ↔ Fahrenheit."),
+        ("$km2mi <km> / $mi2km <mi>", "Kilometers ↔ miles."),
+        ("$kg2lb <kg> / $lb2kg <lb>", "Kilograms ↔ pounds."),
+        ("$m2ft <m> / $ft2m <ft>", "Meters ↔ feet."),
+        ("$bin2dec <bin> / $dec2bin <n>", "Binary ↔ decimal."),
+        ("$hex2dec <hex> / $dec2hex <n>", "Hex ↔ decimal."),
+        ("$oct2dec <oct> / $dec2oct <n>", "Octal ↔ decimal."),
     ]),
     ("🎲 Random / Pick", [
-        ("!choose <a, b, c, ...>", "Pick one of the options."),
-        ("!shuffle <a, b, c, ...>", "Shuffle a comma list."),
-        ("!password [length]", "Generate a strong password (DM)."),
-        ("!color", "Random color preview."),
-        ("!rng [low] [high]", "Random integer in range."),
-        ("!rate <thing>", "Rate something X/10."),
-        ("!ship @a @b", "Ship two members with %."),
-        ("!decide <question>", "Yes / no / maybe."),
-        ("!wyr", "Would you rather prompt."),
-        ("!thisorthat", "This or that prompt."),
+        ("$choose <a, b, c, ...>", "Pick one of the options."),
+        ("$shuffle <a, b, c, ...>", "Shuffle a comma list."),
+        ("$password [length]", "Generate a strong password (DM)."),
+        ("$color", "Random color preview."),
+        ("$rng [low] [high]", "Random integer in range."),
+        ("$rate <thing>", "Rate something X/10."),
+        ("$ship @a @b", "Ship two members with %."),
+        ("$decide <question>", "Yes / no / maybe."),
+        ("$wyr", "Would you rather prompt."),
+        ("$thisorthat", "This or that prompt."),
     ]),
     ("🕒 Time & Date", [
-        ("!time", "Current UTC time."),
-        ("!date", "Current UTC date."),
-        ("!timestamp", "Current Unix timestamp."),
-        ("!age <year>", "Rough age from a birth year."),
-        ("!weekday", "What day of the week is it (UTC)."),
-        ("!uptime", "Bot uptime."),
-        ("!remindme <duration> <message>", "DM-less in-channel reminder."),
-        ("!countdown [n]", "Countdown 1-10 seconds."),
+        ("$time", "Current UTC time."),
+        ("$date", "Current UTC date."),
+        ("$timestamp", "Current Unix timestamp."),
+        ("$age <year>", "Rough age from a birth year."),
+        ("$weekday", "What day of the week is it (UTC)."),
+        ("$uptime", "Bot uptime."),
+        ("$remindme <duration> <message>", "DM-less in-channel reminder."),
+        ("$countdown [n]", "Countdown 1-10 seconds."),
     ]),
     ("📚 Quotes & Jokes", [
-        ("!joke", "Random joke."),
-        ("!dadjoke", "Random dad joke."),
-        ("!fact", "Random fun fact."),
-        ("!quote", "Random quote."),
-        ("!advice", "Random piece of advice."),
-        ("!fortune", "Random fortune-cookie message."),
-        ("!compliment [@member]", "Compliment someone."),
-        ("!roast [@member]", "Roast someone (mild)."),
-        ("!pickup [@member]", "Send a cheesy pickup line."),
-        ("!motivate", "Motivational message."),
+        ("$joke", "Random joke."),
+        ("$dadjoke", "Random dad joke."),
+        ("$fact", "Random fun fact."),
+        ("$quote", "Random quote."),
+        ("$advice", "Random piece of advice."),
+        ("$fortune", "Random fortune-cookie message."),
+        ("$compliment [@member]", "Compliment someone."),
+        ("$roast [@member]", "Roast someone (mild)."),
+        ("$pickup [@member]", "Send a cheesy pickup line."),
+        ("$motivate", "Motivational message."),
     ]),
 ]
-
 
 @bot.command(name="help")
 async def help_cmd(ctx, *, command_name: str = None):
     if command_name:
-        cmd = bot.get_command(command_name.lstrip("!").lower())
+        cmd = bot.get_command(command_name.lstrip("$").lower())
         if cmd is None:
-            await ctx.send(f"No command named `{command_name}` found. Use `!help` to see all commands.")
+            await ctx.send(f"No command named `{command_name}` found. Use `$help` to see all commands.")
             return
         for category, items in HELP_CATEGORIES:
             for usage, desc in items:
-                tokens = [t.lstrip("!").lower() for t in usage.split() if t.startswith("!")]
+                tokens = [t.lstrip("$").lower() for t in usage.split() if t.startswith("$")]
                 if cmd.name.lower() in tokens or any(a.lower() in tokens for a in cmd.aliases):
-                    embed = discord.Embed(title=f"!{cmd.name}", description=f"**Usage:** `{usage}`\n{desc}", color=discord.Color.blurple())
+                    embed = discord.Embed(title=f"${cmd.name}", description=f"**Usage:** `{usage}`\n{desc}", color=discord.Color.blurple())
                     embed.set_footer(text=f"Category: {category}")
                     await ctx.send(embed=embed)
                     return
-        embed = discord.Embed(title=f"!{cmd.name}", description="(no help entry)", color=discord.Color.blurple())
+        embed = discord.Embed(title=f"${cmd.name}", description="(no help entry)", color=discord.Color.blurple())
         await ctx.send(embed=embed)
         return
 
@@ -3346,7 +3327,7 @@ async def help_cmd(ctx, *, command_name: str = None):
     embed = discord.Embed(
         title=f"{bot.user.name} — Commands ({total_cmds} total)",
         description=(
-            "Prefix is `!`. Use `!help <command>` for details on any single command.\n"
+            "Prefix is `$`. Use `$help <command>` for details on any single command.\n"
             "**XP** is earned passively (15-25 per message, 10/min in voice). "
             "Levels follow `level² × 100` total XP."
         ),
@@ -3360,7 +3341,7 @@ async def help_cmd(ctx, *, command_name: str = None):
         names = []
         for usage, _ in items:
             for tok in usage.split():
-                if tok.startswith("!") and len(tok) > 1:
+                if tok.startswith("$") and len(tok) > 1:
                     names.append(f"`{tok}`")
         value = " ".join(names)
         if len(value) > 1024:
@@ -3371,22 +3352,68 @@ async def help_cmd(ctx, *, command_name: str = None):
             field_count = 0
         embed.add_field(name=f"{category} ({len(items)})", value=value, inline=False)
         field_count += 1
-    embed.set_footer(text=f"Use !help <command> for details • {total_cmds} commands")
+    embed.set_footer(text=f"Use $help <command> for details • {total_cmds} commands")
     pages.append(embed)
     for page in pages:
         await ctx.send(embed=page)
-
 
 @bot.command()
 @commands.has_role(secret_role)
 async def secret(ctx):
     await ctx.send("Welcome to the club!")
 
-
 @secret.error
 async def secret_error(ctx, error):
     if isinstance(error, commands.MissingRole):
-        await ctx.send("You do not have permission to do that!")
+        await ctx.send("You do not have permission to do that!") 
 
+import discord
+from discord.ext import commands
+
+# --- CONFIGURATION ---
+BOT_TOKEN = 'YOUR_BOT_TOKEN_HERE'
+WELCOME_CHANNEL_ID = 123456789012345678 # Replace with your channel ID
+
+# --- PASTE YOUR GIF LINK HERE ---
+# Make sure it ends in .gif or is a direct image link!
+WELCOME_GIF_URL = "https://media.tenor.com/YhBEpMqFJPYAAAAd/anime-umbrella.gif" 
+
+# --- BOT SETUP ---
+intents = discord.Intents.default()
+intents.members = True
+
+bot = commands.Bot(command_prefix='!', intents=intents)
+
+# --- WELCOME EVENT ---
+@bot.event
+async def on_member_join(member):
+    channel = bot.get_channel(WELCOME_CHANNEL_ID)
+    
+    if channel:
+        # Create the Embed
+        embed = discord.Embed(
+            # Tags the user in the title for maximum visibility
+            title=f"Hey {member.mention}! 🌂", 
+            description="Hello welcome to Umbrella i hope you will have a great time ✨",
+            color=discord.Color.dark_purple() # Sleek dark purple color
+        )
+        
+        # Sets the big GIF/image in the embed
+        embed.set_image(url=https://cdn.discordapp.com/attachments/1474097126622498982/1502022235399913682/D58D55D1-FEF0-4D05-B816-32AC5E1BBBB1.gif?ex=69fe32b7&is=69fce137&hm=2f0d6ae9310748ebf248536bff6d72a6da9e17fe892fecde52f7fc9a400b34e8&)
+        
+        # Sets their profile picture as a small thumbnail
+        embed.set_thumbnail(url=member.display_avatar.url)
+        
+        # Cool footer with the member count
+        embed.set_footer(text=f"Umbrella Corp • Member #{member.guild.member_count}")
+        
+        # Send the message
+        await channel.send(embed=1474113842807181312)
+
+# --- BOT STARTUP ---
+@bot.event
+async def on_ready():
+    print(f'Logged in as {bot.user.name} (ID: {bot.user.id})')
+    print('------')
 
 bot.run(token, log_handler=handler, log_level=logging.DEBUG)
